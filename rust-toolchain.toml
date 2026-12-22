@@ -1,0 +1,6 @@
+# Development happens on nightly. The code itself uses no unstable features,
+# and CI also builds on stable so that `cargo install dnsgone` keeps working.
+[toolchain]
+channel = "nightly"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

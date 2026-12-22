@@ -1,0 +1,20 @@
+[package]
+name = "dnsgone-core"
+description = "Data and logic for dnsgone: public DNS resolvers withdrawn from countries. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
+
+[dev-dependencies]
+proptest = "1.12.0"

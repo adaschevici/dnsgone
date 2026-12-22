@@ -1,0 +1,85 @@
+//! `dnsgone`: check whether a public DNS resolver you rely on has been
+//! withdrawn from your country.
+//!
+//! Data goes to stdout, diagnostics to stderr.
+//! Exit codes: 0 success, 2 usage or internal error. (1 and 3 are reserved
+//! for findings and inconclusive results of later subcommands.)
+
+mod cli;
+mod list;
+mod render;
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use dnsgone_core::{Dataset, Date};
+
+use crate::cli::{Cli, Command};
+
+const EXIT_OK: u8 = 0;
+const EXIT_ERROR: u8 = 2;
+
+fn main() -> ExitCode {
+    // clap prints usage errors itself and exits with code 2.
+    let cli = Cli::parse();
+    match run(&cli) {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(err) if is_broken_pipe(&err) => ExitCode::from(EXIT_OK),
+        Err(err) => {
+            // Best effort: if stderr is gone there is nowhere left to report.
+            let _ = writeln!(
+                io::stderr(),
+                "dnsgone: error: {}",
+                render::escape(&format!("{err:#}"))
+            );
+            ExitCode::from(EXIT_ERROR)
+        }
+    }
+}
+
+fn run(cli: &Cli) -> Result<()> {
+    let dataset = Dataset::embedded().context("the built-in dataset is broken")?;
+    match &cli.command {
+        Command::List(args) => {
+            let today = match args.as_of {
+                Some(date) => date,
+                None => today_utc()?,
+            };
+            let report = list::build(&dataset, today, args.country.as_deref());
+            let mut out = io::stdout().lock();
+            if args.json {
+                serde_json::to_writer_pretty(&mut out, &report)?;
+                writeln!(out)?;
+            } else {
+                list::write_human(&mut out, &report)?;
+            }
+            out.flush()?;
+            Ok(())
+        }
+    }
+}
+
+fn today_utc() -> Result<Date> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("the system clock is set before 1970; pass --as-of YYYY-MM-DD")?
+        .as_secs();
+    Date::from_unix_seconds(seconds)
+        .context("the system clock is out of range; pass --as-of YYYY-MM-DD")
+}
+
+/// `dnsgone list | head` closes the pipe early; that is not an error.
+fn is_broken_pipe(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            return io_err.kind() == io::ErrorKind::BrokenPipe;
+        }
+        cause
+            .downcast_ref::<serde_json::Error>()
+            .and_then(serde_json::Error::io_error_kind)
+            == Some(io::ErrorKind::BrokenPipe)
+    })
+}

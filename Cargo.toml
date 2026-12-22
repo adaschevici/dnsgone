@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/dnsgone-core", "crates/dnsgone"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+keywords = ["dns", "resolver", "cli", "audit"]
+categories = ["command-line-utilities", "network-programming"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Overflow checks stay on in release: the tool parses untrusted input.
+overflow-checks = true
