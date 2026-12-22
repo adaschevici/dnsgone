@@ -8,15 +8,15 @@ after court orders, and others have shut down. Devices and configs that
 hardcode them fail without an obvious explanation. `dnsgone` keeps a dated,
 sourced list of those withdrawals and tells you what applies to you.
 
-Status: early. `list` works today. `scan` (find hardcoded resolvers in files)
-and `check` (am I affected on this network) are in progress.
+Status: early. `list` and `scan` work today. `check` (am I affected on this
+network) is in progress.
 
 ## What it will and will not do
 
 - It only reads. It never changes DNS settings or files.
 - It needs no administrator rights.
 - It sends no telemetry and has no update check.
-- `list` uses no network at all.
+- `list` and `scan` use no network at all.
 
 ## Install
 
@@ -29,6 +29,54 @@ cargo install --locked --path crates/dnsgone
 
 ## Usage
 
+### Find hardcoded resolvers
+
+```sh
+dnsgone scan                      # the current directory
+dnsgone scan /etc ~/infra         # several files or directories
+dnsgone scan --country BE         # only what stops working in Belgium
+dnsgone scan --json               # machine-readable
+```
+
+```text
+./etc/resolv.conf:1:12: setting: 1.1.1.1 (Cloudflare 1.1.1.1)
+    nameserver 1.1.1.1
+./k8s/pod.yaml:4:9: setting: 208.67.222.222 (Cisco OpenDNS)
+    - 208.67.222.222
+
+Found 2 settings and 0 mentions in 2 of 3 files.
+
+Cloudflare 1.1.1.1 (1 finding)
+    BE from 2027-01-09: stops in 22 days
+```
+
+Addresses are compared as addresses, not as text: `1.1.1.10` is not
+`1.1.1.1`, and every spelling of `2606:4700:4700::1111` is found. DoH and DoT
+hostnames such as `cloudflare-dns.com` are found too.
+
+Each finding is a **setting** or a **mention**. A setting is a line that
+configures or queries a DNS server: `nameserver 1.1.1.1`, a `dns:` list in
+YAML, `"dns": [...]` in JSON, `--dns=1.1.1.1`, `dig @1.1.1.1`, a
+`/dns-query` URL. Everything else is a mention, and so is anything in a
+comment or in documentation. This is a heuristic over lines, not a parser for
+each format, so read the findings before acting on them.
+
+What `scan` reads: regular text files up to 5 MiB. It honours `.gitignore`,
+`.ignore` and a `.dnsgoneignore` file with the same syntax (`--no-ignore`
+turns that off), always skips `.git`, and does not follow symlinks inside a
+directory. It cannot see settings that live outside files, such as a
+router's DHCP options or a cloud console.
+
+In CI, the exit code does the work:
+
+```sh
+dnsgone scan --country BE         # exit 1 if a setting is found
+dnsgone scan --fail-on mention    # stricter: any occurrence
+dnsgone scan --fail-on never      # report only
+```
+
+### Show the dataset
+
 ```sh
 dnsgone list                      # everything known
 dnsgone list --country BE         # one country
@@ -36,8 +84,8 @@ dnsgone list --as-of 2027-01-09   # as if it were that day
 dnsgone list --json               # machine-readable
 ```
 
-Exit codes: `0` success, `2` usage or internal error. Data goes to stdout,
-diagnostics to stderr.
+Exit codes: `0` success or nothing found, `1` findings, `2` usage or internal
+error. Data goes to stdout, diagnostics to stderr.
 
 ## The dataset
 

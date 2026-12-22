@@ -2,12 +2,14 @@
 //! withdrawn from your country.
 //!
 //! Data goes to stdout, diagnostics to stderr.
-//! Exit codes: 0 success, 2 usage or internal error. (1 and 3 are reserved
-//! for findings and inconclusive results of later subcommands.)
+//! Exit codes: 0 success or nothing found, 1 findings, 2 usage or internal
+//! error. (3 is reserved for inconclusive results of `check`.)
 
 mod cli;
 mod list;
 mod render;
+mod scan;
+mod walk;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -20,13 +22,14 @@ use dnsgone_core::{Dataset, Date};
 use crate::cli::{Cli, Command};
 
 const EXIT_OK: u8 = 0;
+const EXIT_FINDINGS: u8 = 1;
 const EXIT_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
     // clap prints usage errors itself and exits with code 2.
     let cli = Cli::parse();
     match run(&cli) {
-        Ok(()) => ExitCode::from(EXIT_OK),
+        Ok(code) => ExitCode::from(code),
         Err(err) if is_broken_pipe(&err) => ExitCode::from(EXIT_OK),
         Err(err) => {
             // Best effort: if stderr is gone there is nowhere left to report.
@@ -40,7 +43,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: &Cli) -> Result<()> {
+fn run(cli: &Cli) -> Result<u8> {
     let dataset = Dataset::embedded().context("the built-in dataset is broken")?;
     match &cli.command {
         Command::List(args) => {
@@ -57,7 +60,27 @@ fn run(cli: &Cli) -> Result<()> {
                 list::write_human(&mut out, &report)?;
             }
             out.flush()?;
-            Ok(())
+            Ok(EXIT_OK)
+        }
+        Command::Scan(args) => {
+            let today = match args.as_of {
+                Some(date) => date,
+                None => today_utc()?,
+            };
+            let report = scan::run(&dataset, today, args)?;
+            let mut out = io::stdout().lock();
+            if args.json {
+                serde_json::to_writer_pretty(&mut out, &report)?;
+                writeln!(out)?;
+            } else {
+                scan::write_human(&mut out, &report)?;
+            }
+            out.flush()?;
+            Ok(if report.fails(args.fail_on) {
+                EXIT_FINDINGS
+            } else {
+                EXIT_OK
+            })
         }
     }
 }

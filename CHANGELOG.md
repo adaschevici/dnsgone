@@ -8,6 +8,9 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `dnsgone scan`: finds withdrawn resolvers hardcoded in files and
+  directories, tells settings from mentions, and exits with 1 on findings.
+  Supports `--country`, `--as-of`, `--json`, `--fail-on` and `--no-ignore`.
 - `dnsgone list`: prints the built-in dataset of public DNS resolvers that
   were withdrawn from a country or shut down, with `--country`, `--as-of`
   and `--json`.

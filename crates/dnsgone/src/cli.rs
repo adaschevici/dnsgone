@@ -1,6 +1,8 @@
 //! Command-line definition.
 
-use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use dnsgone_core::Date;
 use dnsgone_core::dataset::is_country_code;
 
@@ -20,6 +22,48 @@ pub struct Cli {
 pub enum Command {
     /// Print the built-in list of resolver withdrawals. Uses no network.
     List(ListArgs),
+    /// Find withdrawn resolvers hardcoded in files. Reads only; no network.
+    ///
+    /// Exits with 1 when something at or above --fail-on is found.
+    Scan(ScanArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ScanArgs {
+    /// Files or directories to scan.
+    #[arg(value_name = "PATH", default_value = ".")]
+    pub paths: Vec<PathBuf>,
+
+    /// Only report resolvers withdrawn from this country (e.g. BE), plus
+    /// resolvers that shut down everywhere. Default: any country.
+    #[arg(long, value_name = "CC", value_parser = parse_country)]
+    pub country: Option<String>,
+
+    /// Evaluate as if today were this date (YYYY-MM-DD). Default: today, UTC.
+    #[arg(long, value_name = "DATE", value_parser = parse_date)]
+    pub as_of: Option<Date>,
+
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+
+    /// What makes the exit code 1: a resolver setting, any mention, or never.
+    #[arg(long, value_enum, value_name = "LEVEL", default_value_t = FailOn::Config)]
+    pub fail_on: FailOn,
+
+    /// Also scan files excluded by .gitignore, .ignore and .dnsgoneignore.
+    #[arg(long)]
+    pub no_ignore: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FailOn {
+    /// Exit 1 only for recognised resolver settings.
+    Config,
+    /// Exit 1 for any occurrence, including documentation and comments.
+    Mention,
+    /// Always exit 0 unless the scan itself fails.
+    Never,
 }
 
 #[derive(Debug, Args)]

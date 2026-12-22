@@ -4,11 +4,17 @@
 //! in a native binary, in tests and on `wasm32-unknown-unknown`. Callers pass
 //! in "today" and whatever they observed.
 
+pub mod classify;
 pub mod dataset;
 pub mod date;
+pub mod extract;
+pub mod scan;
 
+pub use classify::Confidence;
 pub use dataset::{
     Dataset, DatasetError, Operator, OperatorStatus, Phase, Source, SourceKind, Withdrawal,
     WithdrawalStatus,
 };
 pub use date::{Date, DateError};
+pub use extract::{MatchKind, Matcher};
+pub use scan::{FileScan, Finding, scan_text};
