@@ -85,5 +85,6 @@ jobs:
           command: check
           arguments: --all-features
       - run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo install cargo-audit --locked
+      # Pinned: an unpinned install would run whatever was published last.
+      - run: cargo install cargo-audit --locked --version 0.23.0
       - run: cargo audit

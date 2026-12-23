@@ -3,7 +3,7 @@
 //!
 //! Data goes to stdout, diagnostics to stderr.
 //! Exit codes: 0 success or nothing found, 1 findings, 2 usage or internal
-//! error. (3 is reserved for inconclusive results of `check`.)
+//! error, 3 incomplete (nothing found, but not everything could be checked).
 
 mod cli;
 mod list;
@@ -24,6 +24,7 @@ use crate::cli::{Cli, Command};
 const EXIT_OK: u8 = 0;
 const EXIT_FINDINGS: u8 = 1;
 const EXIT_ERROR: u8 = 2;
+const EXIT_INCOMPLETE: u8 = 3;
 
 fn main() -> ExitCode {
     // clap prints usage errors itself and exits with code 2.
@@ -68,21 +69,33 @@ fn run(cli: &Cli) -> Result<u8> {
                 None => today_utc()?,
             };
             let report = scan::run(&dataset, today, args)?;
-            let mut out = io::stdout().lock();
-            if args.json {
-                serde_json::to_writer_pretty(&mut out, &report)?;
-                writeln!(out)?;
-            } else {
-                scan::write_human(&mut out, &report)?;
+            // Decided before anything is written: the verdict must not
+            // depend on whether the reader of the output stays around.
+            let code = match report.outcome(scan::fail_level(args)) {
+                scan::Outcome::Clean => EXIT_OK,
+                scan::Outcome::Findings => EXIT_FINDINGS,
+                scan::Outcome::Incomplete => EXIT_INCOMPLETE,
+            };
+            match write_scan(&report, args.json) {
+                Ok(()) => Ok(code),
+                // `dnsgone scan | head` must still fail the pipeline.
+                Err(err) if is_broken_pipe(&err) => Ok(code),
+                Err(err) => Err(err),
             }
-            out.flush()?;
-            Ok(if report.fails(args.fail_on) {
-                EXIT_FINDINGS
-            } else {
-                EXIT_OK
-            })
         }
     }
+}
+
+fn write_scan(report: &scan::ScanReport<'_>, json: bool) -> Result<()> {
+    let mut out = io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(&mut out, report)?;
+        writeln!(out)?;
+    } else {
+        scan::write_human(&mut out, report)?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 fn today_utc() -> Result<Date> {

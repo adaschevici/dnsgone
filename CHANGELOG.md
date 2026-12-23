@@ -18,3 +18,30 @@ All notable changes to this project are recorded here. The format follows
   France), Quad9 (France), Mullvad DNS and DNS0.EU.
 - Dataset sources carry a kind, the day they were read and an optional web
   archive snapshot.
+- `scan --strict` for trees you do not control, and `scan --no-excerpt`.
+- `scan` reads UTF-16 files that start with a byte-order mark.
+- `scan` finds legacy IPv4 spellings (`1.1`, `0x01010101`, `1.1.1.01`,
+  `16843009`) inside resolver settings.
+
+### Security
+
+Hardening from the first security review, before any release:
+
+- A scan that could not read everything and found nothing now exits with 3
+  and says `INCOMPLETE`, instead of exiting 0 (unreadable files, directories
+  past the depth limit of 64, oversized ignore files).
+- Ignore files larger than 64 KiB are refused; a 7 MB `.gitignore` used
+  2.6 GB of memory.
+- At most 100,000 findings are kept in memory and listed; all are counted.
+- Column numbers are computed incrementally; a long line with many matches
+  no longer costs quadratic time.
+- Excerpts are a short window around the match instead of the whole line.
+- Invisible and format characters (zero-width, line separators, tags) are
+  escaped in output, in addition to control and bidi characters.
+- Files are opened without blocking and without following a symlink swapped
+  in after listing (Unix).
+- The exit code no longer turns to 0 when the reader of the output goes
+  away.
+- A leading `*` no longer makes a line a comment, so crontab lines count as
+  settings.
+- CI installs a pinned version of cargo-audit.

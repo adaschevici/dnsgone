@@ -11,12 +11,28 @@ use serde::Serialize;
 
 use crate::cli::{FailOn, ScanArgs};
 use crate::render::escape;
-use crate::walk::{self, MAX_FILE_BYTES, WalkStats};
+use crate::walk::{self, MAX_DEPTH, MAX_FILE_BYTES, MAX_IGNORE_FILE_BYTES, WalkOptions, WalkStats};
 
 const FORMAT_VERSION: u32 = 1;
 
 /// Most warnings about unreadable entries printed before going quiet.
 const MAX_WARNINGS: u64 = 20;
+
+/// Most findings kept in memory and reported in one run. Beyond this they
+/// are still counted, so the totals and the exit code stay right.
+pub const MAX_FINDINGS_TOTAL: usize = 100_000;
+
+/// What a scan amounts to, in order of precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Everything was looked at and nothing at the failing level was found.
+    Clean,
+    /// Something at or above the failing level was found.
+    Findings,
+    /// Nothing at the failing level was found, but part of the tree could
+    /// not be looked at, so this is not an all-clear.
+    Incomplete,
+}
 
 /// Everything `scan` prints, in a shape that is stable for `--json`.
 #[derive(Debug, Serialize)]
@@ -30,6 +46,13 @@ pub struct ScanReport<'a> {
     /// Country filter, if one was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country: Option<&'a str>,
+    /// False when part of the tree could not be looked at. A scan with no
+    /// findings is only an all-clear when this is true.
+    pub complete: bool,
+    /// Why the scan is not complete. Empty when `complete` is true.
+    pub incomplete_reasons: Vec<String>,
+    /// Whether .gitignore, .ignore and .dnsgoneignore files were honoured.
+    pub ignore_files_honoured: bool,
     pub findings: Vec<FindingRow<'a>>,
     /// Operators that were found, with why they matter.
     pub operators: Vec<OperatorRow<'a>>,
@@ -47,7 +70,9 @@ pub struct FindingRow<'a> {
     pub confidence: Confidence,
     pub operator: &'a str,
     pub operator_name: &'a str,
-    pub excerpt: String,
+    /// Part of the line around the match. Absent with `--no-excerpt`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,17 +103,72 @@ pub struct Stats {
     pub truncated_files: u64,
     pub config_findings: u64,
     pub mention_findings: u64,
+    /// True when more findings were counted than are listed.
+    pub findings_truncated: bool,
 }
 
 impl ScanReport<'_> {
-    /// Whether the findings should turn the exit code to 1.
-    pub fn fails(&self, level: FailOn) -> bool {
-        match level {
-            FailOn::Config => self.stats.config_findings > 0,
-            FailOn::Mention => self.stats.config_findings + self.stats.mention_findings > 0,
-            FailOn::Never => false,
+    /// What the scan amounts to at the given failing level.
+    ///
+    /// Findings win over incompleteness: a known problem is the more useful
+    /// signal. `FailOn::Never` asks for a report only, so it is always
+    /// `Clean`; the report itself still says when it is incomplete.
+    pub fn outcome(&self, level: FailOn) -> Outcome {
+        let failing = match level {
+            FailOn::Config => self.stats.config_findings,
+            FailOn::Mention => self.stats.config_findings + self.stats.mention_findings,
+            FailOn::Never => return Outcome::Clean,
+        };
+        if failing > 0 {
+            Outcome::Findings
+        } else if self.complete {
+            Outcome::Clean
+        } else {
+            Outcome::Incomplete
         }
     }
+}
+
+/// The failing level in force: `--strict` raises it to any mention.
+pub fn fail_level(args: &ScanArgs) -> FailOn {
+    if args.strict {
+        FailOn::Mention
+    } else {
+        args.fail_on
+    }
+}
+
+/// Lists what kept the scan from looking at everything.
+fn incomplete_reasons(stats: &Stats, strict: bool) -> Vec<String> {
+    let walk = &stats.walk;
+    let mut reasons = Vec::new();
+    if walk.unreadable > 0 {
+        reasons.push(format!(
+            "{} could not be read",
+            plural(walk.unreadable, "file or directory", "files or directories")
+        ));
+    }
+    if walk.depth_limited > 0 {
+        reasons.push(format!(
+            "{} at the depth limit of {MAX_DEPTH} not entered",
+            plural(walk.depth_limited, "directory", "directories")
+        ));
+    }
+    if walk.ignore_too_large > 0 {
+        reasons.push(format!(
+            "{} not entered because an ignore file there is over {} KiB",
+            plural(walk.ignore_too_large, "directory", "directories"),
+            MAX_IGNORE_FILE_BYTES / 1024
+        ));
+    }
+    if strict && walk.skipped_large > 0 {
+        reasons.push(format!(
+            "{} over the size limit of {} MiB not read",
+            plural(walk.skipped_large, "file", "files"),
+            MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    reasons
 }
 
 /// Walks the paths in `args` and builds the report.
@@ -101,9 +181,15 @@ pub fn run<'a>(dataset: &'a Dataset, today: Date, args: &'a ScanArgs) -> Result<
     let mut stats = Stats::default();
     let mut warnings = 0u64;
 
+    let options = WalkOptions {
+        no_ignore: args.no_ignore || args.strict,
+        include_binary: args.strict,
+    };
+    let keep_excerpt = !args.no_excerpt;
+
     stats.walk = walk::walk(
         &args.paths,
-        args.no_ignore,
+        options,
         |path, text| {
             let shown = path.to_string_lossy();
             let result = scan_text(&matcher, &shown, text);
@@ -125,6 +211,10 @@ pub fn run<'a>(dataset: &'a Dataset, today: Date, args: &'a ScanArgs) -> Result<
                     Confidence::Config => stats.config_findings += 1,
                     Confidence::Mention => stats.mention_findings += 1,
                 }
+                if findings.len() >= MAX_FINDINGS_TOTAL {
+                    stats.findings_truncated = true;
+                    continue;
+                }
                 findings.push(FindingRow {
                     path: shown.clone().into_owned(),
                     line: f.line,
@@ -134,7 +224,7 @@ pub fn run<'a>(dataset: &'a Dataset, today: Date, args: &'a ScanArgs) -> Result<
                     confidence: f.confidence,
                     operator: &op.id,
                     operator_name: &op.name,
-                    excerpt: f.excerpt,
+                    excerpt: keep_excerpt.then_some(f.excerpt),
                 });
             }
         },
@@ -177,11 +267,16 @@ pub fn run<'a>(dataset: &'a Dataset, today: Date, args: &'a ScanArgs) -> Result<
         })
         .collect();
 
+    let incomplete_reasons = incomplete_reasons(&stats, args.strict);
+
     Ok(ScanReport {
         format: FORMAT_VERSION,
         dataset_updated: dataset.updated,
         as_of: today,
         country,
+        complete: incomplete_reasons.is_empty(),
+        incomplete_reasons,
+        ignore_files_honoured: !options.no_ignore,
         findings,
         operators,
         stats,
@@ -218,7 +313,9 @@ pub fn write_human(out: &mut impl Write, report: &ScanReport<'_>) -> io::Result<
             escape(&f.text),
             escape(f.operator_name)
         )?;
-        writeln!(out, "    {}", escape(&f.excerpt))?;
+        if let Some(excerpt) = &f.excerpt {
+            writeln!(out, "    {}", escape(excerpt))?;
+        }
     }
     if !report.findings.is_empty() {
         writeln!(out)?;
@@ -226,7 +323,12 @@ pub fn write_human(out: &mut impl Write, report: &ScanReport<'_>) -> io::Result<
 
     let stats = &report.stats;
     let files = plural(stats.walk.files_scanned, "file", "files");
-    if report.findings.is_empty() {
+    if report.findings.is_empty() && !report.complete {
+        writeln!(
+            out,
+            "INCOMPLETE: no withdrawn resolvers found in {files}, but not everything could be checked."
+        )?;
+    } else if report.findings.is_empty() {
         writeln!(out, "No withdrawn resolvers found in {files}.")?;
     } else {
         writeln!(
@@ -279,6 +381,26 @@ pub fn write_human(out: &mut impl Write, report: &ScanReport<'_>) -> io::Result<
             "Skipped: {} (size limit {} MiB).",
             parts.join(", "),
             MAX_FILE_BYTES / (1024 * 1024)
+        )?;
+    }
+    if !report.complete {
+        writeln!(out)?;
+        writeln!(out, "Not checked:")?;
+        for reason in &report.incomplete_reasons {
+            writeln!(out, "    {reason}")?;
+        }
+    }
+    if stats.findings_truncated {
+        writeln!(
+            out,
+            "Only the first {MAX_FINDINGS_TOTAL} findings are listed; the totals count all of them."
+        )?;
+    }
+    if report.findings.is_empty() && report.ignore_files_honoured {
+        writeln!(
+            out,
+            "Files excluded by .gitignore, .ignore and .dnsgoneignore were not scanned; \
+             use --no-ignore to include them."
         )?;
     }
     if stats.truncated_files > 0 {

@@ -24,7 +24,8 @@ pub enum Command {
     List(ListArgs),
     /// Find withdrawn resolvers hardcoded in files. Reads only; no network.
     ///
-    /// Exits with 1 when something at or above --fail-on is found.
+    /// Exits with 1 when something at or above --fail-on is found, and with
+    /// 3 when nothing was found but part of the tree could not be checked.
     Scan(ScanArgs),
 }
 
@@ -54,6 +55,17 @@ pub struct ScanArgs {
     /// Also scan files excluded by .gitignore, .ignore and .dnsgoneignore.
     #[arg(long)]
     pub no_ignore: bool,
+
+    /// For trees you do not control: ignore files are not honoured, files
+    /// with NUL bytes are scanned too, any mention makes the exit code 1,
+    /// and files over the size limit make the scan incomplete (exit 3).
+    #[arg(long, conflicts_with = "fail_on")]
+    pub strict: bool,
+
+    /// Do not print the line a finding is on. Use this when the output goes
+    /// to logs and scanned lines may hold secrets.
+    #[arg(long)]
+    pub no_excerpt: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

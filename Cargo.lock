@@ -278,6 +278,7 @@ dependencies = [
  "clap",
  "dnsgone-core",
  "ignore",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

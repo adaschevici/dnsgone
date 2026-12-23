@@ -15,7 +15,7 @@
 
 use serde::Serialize;
 
-use crate::extract::Match;
+use crate::extract::{Match, Spelling};
 
 /// How sure the classifier is that a match is a resolver setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -76,6 +76,10 @@ impl Classifier {
     ///
     /// Must be called for every line, including lines without matches.
     /// Appends one [`Confidence`] per entry of `matches` to `out`.
+    ///
+    /// A match in a legacy spelling ([`Spelling::Legacy`]) that comes back as
+    /// [`Confidence::Mention`] is noise, such as a version number, and the
+    /// caller should drop it.
     pub fn line(&mut self, line: &str, matches: &[Match], out: &mut Vec<Confidence>) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -108,7 +112,14 @@ impl Classifier {
             dns_word_seen = dns_word_seen || self.has_dns_word(gap);
             cursor = m.end;
             let after = line.get(m.end..).unwrap_or("");
-            let config = inside_dns_block || dns_word_seen || after.starts_with("/dns-query");
+            let config = match m.spelling {
+                // `1.1` reads as a version number almost everywhere, so it
+                // only counts directly after the resolv.conf keyword.
+                Spelling::LegacyTwoPart => last_word_is(gap, "nameserver"),
+                Spelling::Standard | Spelling::Legacy => {
+                    inside_dns_block || dns_word_seen || after.starts_with("/dns-query")
+                }
+            };
             out.push(if config {
                 Confidence::Config
             } else {
@@ -148,9 +159,16 @@ impl Classifier {
 }
 
 fn is_comment(trimmed: &str) -> bool {
-    ["#", "//", ";", "/*", "*", "<!--"]
+    // A bare `*` is not a comment marker: crontab lines start with one.
+    ["#", "//", ";", "/*", "<!--"]
         .iter()
         .any(|marker| trimmed.starts_with(marker))
+}
+
+fn last_word_is(text: &str, word: &str) -> bool {
+    text.split_whitespace()
+        .next_back()
+        .is_some_and(|last| last.eq_ignore_ascii_case(word))
 }
 
 /// A line that ends by opening a list, map or block: `dns:`, `"dns": [`,
@@ -239,6 +257,12 @@ mod tests {
                 "stubby.yml",
                 "tls_auth_name: \"cloudflare-dns.com\"\ndns_x: 1.1.1.1",
             ),
+            ("crontab", "* * * * * dig @1.1.1.1 example.com"),
+            ("/etc/resolv.conf", "nameserver 16843009"),
+            ("/etc/resolv.conf", "nameserver 1.1"),
+            ("/etc/resolv.conf", "NameServer\t1.1"),
+            ("/etc/resolv.conf", "nameserver 0x1.0x1.0x1.0x1"),
+            ("x.yml", "dns: 1.1.257"),
         ] {
             let got = run(path, text);
             assert!(!got.is_empty(), "{path}: nothing matched in {text:?}");
@@ -357,6 +381,25 @@ other:
         ] {
             let got = run(path, text);
             assert!(!got.is_empty(), "{path}: nothing matched");
+            assert!(
+                got.iter().all(|(_, c)| *c == Confidence::Mention),
+                "{path}: {text:?} gave {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_spellings_outside_a_setting_are_mentions() {
+        for (path, text) in [
+            ("requirements.txt", "dnspython==1.1"),
+            ("versions.yml", "coredns: 1.1"),
+            ("versions.yml", "dns_version: 1.1"),
+            ("build.gradle", "version = 1.1"),
+            ("x.conf", "retries 16843009"),
+            ("/etc/resolv.conf", "# nameserver 1.1"),
+            ("/etc/resolv.conf", "options ndots:1 timeout 1.1"),
+        ] {
+            let got = run(path, text);
             assert!(
                 got.iter().all(|(_, c)| *c == Confidence::Mention),
                 "{path}: {text:?} gave {got:?}"

@@ -30,6 +30,20 @@ pub enum MatchKind {
     Hostname,
 }
 
+/// How an address was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spelling {
+    /// The usual form, or a hostname.
+    Standard,
+    /// A form only the old `inet_aton` parser accepts: one number
+    /// (`16843009`), three parts (`1.1.257`), hex or octal parts
+    /// (`0x1.0x1.0x1.0x1`, `1.1.1.01`). System resolvers still honour these.
+    Legacy,
+    /// Two parts, as in `1.1` for `1.0.0.1`. Kept apart because it looks
+    /// exactly like a version number.
+    LegacyTwoPart,
+}
+
 /// One occurrence of a known resolver in a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Match {
@@ -41,6 +55,9 @@ pub struct Match {
     pub operator: usize,
     /// Address or hostname.
     pub kind: MatchKind,
+    /// Whether the address is written in a legacy form. Legacy matches are
+    /// only meaningful inside a resolver setting; see [`crate::classify`].
+    pub spelling: Spelling,
 }
 
 /// A lookup table built from a [`Dataset`].
@@ -126,6 +143,7 @@ impl<'a> Matcher<'a> {
                         end: base + offset + trimmed.len(),
                         operator,
                         kind: MatchKind::Address,
+                        spelling: Spelling::Standard,
                     });
                 }
                 return;
@@ -146,6 +164,7 @@ impl<'a> Matcher<'a> {
                             end,
                             operator,
                             kind: MatchKind::Address,
+                            spelling: Spelling::Standard,
                         });
                     }
                 } else if let Some(operator) = self.lookup_hostname(trimmed) {
@@ -154,6 +173,17 @@ impl<'a> Matcher<'a> {
                         end,
                         operator,
                         kind: MatchKind::Hostname,
+                        spelling: Spelling::Standard,
+                    });
+                } else if let Some((v4, spelling)) = parse_legacy_ipv4(trimmed)
+                    && let Some(&operator) = self.addresses.get(&IpAddr::V4(v4))
+                {
+                    out.push(Match {
+                        start,
+                        end,
+                        operator,
+                        kind: MatchKind::Address,
+                        spelling,
                     });
                 }
             }
@@ -173,6 +203,60 @@ impl<'a> Matcher<'a> {
             self.hostnames.get(candidate).copied()
         }
     }
+}
+
+/// Parses the IPv4 forms that `inet_aton` accepts and `Ipv4Addr::from_str`
+/// rejects: 1 to 4 parts, each decimal, octal (leading `0`) or hex (`0x`),
+/// where the last part fills all remaining bytes.
+///
+/// Returns `None` for the standard dotted quad, which the caller has already
+/// tried, and for anything that is not a number.
+fn parse_legacy_ipv4(text: &str) -> Option<(Ipv4Addr, Spelling)> {
+    if text.len() > 43 {
+        // Four parts of at most ten digits each, plus three dots.
+        return None;
+    }
+    let mut parts = [0u32; 4];
+    let mut count = 0;
+    for piece in text.split('.') {
+        let slot = parts.get_mut(count)?;
+        *slot = parse_legacy_number(piece)?;
+        count += 1;
+    }
+    let [a, b, c, d] = parts;
+    let byte = |n: u32| u8::try_from(n).ok();
+    let (value, spelling) = match count {
+        1 => (a, Spelling::Legacy),
+        2 if b <= 0x00ff_ffff => (u32::from(byte(a)?) << 24 | b, Spelling::LegacyTwoPart),
+        3 if c <= 0xffff => (
+            u32::from(byte(a)?) << 24 | u32::from(byte(b)?) << 16 | c,
+            Spelling::Legacy,
+        ),
+        4 => (
+            u32::from_be_bytes([byte(a)?, byte(b)?, byte(c)?, byte(d)?]),
+            Spelling::Legacy,
+        ),
+        _ => return None,
+    };
+    Some((Ipv4Addr::from(value), spelling))
+}
+
+fn parse_legacy_number(piece: &str) -> Option<u32> {
+    let (digits, radix) = if let Some(hex) = piece
+        .strip_prefix("0x")
+        .or_else(|| piece.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if piece.len() > 1 && piece.starts_with('0') {
+        (piece, 8)
+    } else {
+        (piece, 10)
+    };
+    // `from_str_radix` would accept a sign; digits only here.
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, radix).ok()
 }
 
 /// Bytes that can be part of an address, a hostname or a `host:port` pair.
@@ -209,10 +293,87 @@ mod tests {
         Dataset::embedded().unwrap()
     }
 
+    /// Matches in the standard spelling, which is what counts everywhere.
     fn found<'a>(matcher: &Matcher<'_>, line: &'a str) -> Vec<&'a str> {
         let mut out = Vec::new();
         matcher.find(line, &mut out);
-        out.iter().map(|m| &line[m.start..m.end]).collect()
+        out.iter()
+            .filter(|m| m.spelling == Spelling::Standard)
+            .map(|m| &line[m.start..m.end])
+            .collect()
+    }
+
+    fn legacy(line: &str) -> Vec<(String, Spelling)> {
+        let data = data();
+        let matcher = Matcher::new(&data, None);
+        let mut out = Vec::new();
+        matcher.find(line, &mut out);
+        out.iter()
+            .filter(|m| m.spelling != Spelling::Standard)
+            .map(|m| (line[m.start..m.end].to_owned(), m.spelling))
+            .collect()
+    }
+
+    #[test]
+    fn legacy_spellings_of_known_addresses_are_reported_as_legacy() {
+        for (line, spelling) in [
+            ("16843009", Spelling::Legacy), // 1.1.1.1
+            ("0x01010101", Spelling::Legacy),
+            ("0X1010101", Spelling::Legacy),
+            ("0100200401", Spelling::Legacy), // octal 1.1.1.1
+            ("1.1.257", Spelling::Legacy),
+            ("0x1.0x1.0x1.0x1", Spelling::Legacy),
+            ("1.1.1.01", Spelling::Legacy),
+            ("01.01.01.01", Spelling::Legacy),
+            ("1.1", Spelling::LegacyTwoPart),      // 1.0.0.1
+            ("1.65793", Spelling::LegacyTwoPart),  // 1.1.1.1
+            ("9.592137", Spelling::LegacyTwoPart), // 9.9.9.9
+        ] {
+            assert_eq!(legacy(line), [(line.to_owned(), spelling)], "{line}");
+        }
+    }
+
+    #[test]
+    fn legacy_parser_rejects_what_inet_aton_rejects() {
+        for text in [
+            "",
+            ".",
+            "1.",
+            ".1",
+            "1..1",
+            "1.1.1.1.1",
+            "256.1.1.1",
+            "1.256.1.1",
+            "1.1.65536",
+            "1.16777216",
+            "4294967296",
+            "0x",
+            "0x1g",
+            "09",
+            "1.1.1.0x",
+            "+1.1",
+            "-1",
+            "1e3",
+            "１.１",
+            "0x100000000",
+        ] {
+            assert_eq!(parse_legacy_ipv4(text), None, "{text:?}");
+        }
+        assert_eq!(
+            parse_legacy_ipv4("4294967295"),
+            Some((Ipv4Addr::BROADCAST, Spelling::Legacy))
+        );
+        assert_eq!(
+            parse_legacy_ipv4("0"),
+            Some((Ipv4Addr::UNSPECIFIED, Spelling::Legacy))
+        );
+    }
+
+    #[test]
+    fn legacy_spellings_of_other_addresses_do_not_match() {
+        for line in ["2.90", "1.4", "16843020", "3.11.4", "0x7f000001"] {
+            assert!(legacy(line).is_empty(), "{line}");
+        }
     }
 
     #[test]
@@ -377,6 +538,17 @@ mod tests {
         }
 
         #[test]
+        fn legacy_parser_never_panics(text in "[0-9a-fxX.]{0,48}") {
+            let _ = parse_legacy_ipv4(&text);
+        }
+
+        #[test]
+        fn legacy_parser_agrees_with_plain_decimal(value: u32) {
+            let parsed = parse_legacy_ipv4(&value.to_string());
+            prop_assert_eq!(parsed, Some((Ipv4Addr::from(value), Spelling::Legacy)));
+        }
+
+        #[test]
         fn noise_from_the_address_alphabet_never_panics(line in "[0-9a-f.:_ -]{0,120}") {
             let data = data();
             let m = Matcher::new(&data, None);
@@ -400,6 +572,9 @@ mod tests {
             let mut out = Vec::new();
             m.find(&line, &mut out);
             for hit in out {
+                if hit.spelling != Spelling::Standard {
+                    continue;
+                }
                 let text = &line[hit.start..hit.end];
                 let addr: IpAddr = text.parse().unwrap();
                 prop_assert!(data.operator_for_address(addr).is_some(), "{} in {}", text, line);

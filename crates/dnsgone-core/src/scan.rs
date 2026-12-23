@@ -6,13 +6,16 @@
 use serde::Serialize;
 
 use crate::classify::{Classifier, Confidence};
-use crate::extract::{Match, MatchKind, Matcher};
+use crate::extract::{Match, MatchKind, Matcher, Spelling};
 
 /// Most findings kept per file. A file with more is reported as truncated.
 pub const MAX_FINDINGS_PER_FILE: usize = 1000;
 
-/// Longest excerpt kept per finding, in characters.
-pub const MAX_EXCERPT_CHARS: usize = 160;
+/// Characters of context kept before a match in the excerpt.
+pub const EXCERPT_BEFORE_CHARS: usize = 48;
+
+/// Characters of context kept after a match in the excerpt.
+pub const EXCERPT_AFTER_CHARS: usize = 12;
 
 /// One place where a known resolver appears.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,7 +33,8 @@ pub struct Finding {
     pub kind: MatchKind,
     /// Setting or mention.
     pub confidence: Confidence,
-    /// The line, trimmed and shortened.
+    /// The match with a little context on either side, never the whole
+    /// line: config lines often carry secrets next to the resolver.
     pub excerpt: String,
 }
 
@@ -59,33 +63,70 @@ pub fn scan_text(matcher: &Matcher<'_>, path_hint: &str, text: &str) -> FileScan
         // The classifier keeps block state, so it sees every line.
         classifier.line(line, &matches, &mut confidences);
 
+        // Matches come in order of position, so the column is counted
+        // forward from the previous match instead of from the line start.
+        let mut counted_to = 0;
+        let mut chars_before = 0usize;
         for (m, confidence) in matches.iter().zip(&confidences) {
+            if m.spelling != Spelling::Standard && *confidence != Confidence::Config {
+                // `1.1` or `16843009` outside a resolver setting: a version
+                // or some other number, not an address.
+                continue;
+            }
             if result.findings.len() >= MAX_FINDINGS_PER_FILE {
                 result.truncated = true;
                 return result;
             }
-            let (Some(before), Some(matched)) = (line.get(..m.start), line.get(m.start..m.end))
+            let (Some(gap), Some(matched)) =
+                (line.get(counted_to..m.start), line.get(m.start..m.end))
             else {
                 continue;
             };
+            chars_before = chars_before.saturating_add(gap.chars().count());
+            counted_to = m.start;
             result.findings.push(Finding {
                 line: index.saturating_add(1),
-                column: before.chars().count().saturating_add(1),
+                column: chars_before.saturating_add(1),
                 text: matched.to_owned(),
                 operator: m.operator,
                 kind: m.kind,
                 confidence: *confidence,
-                excerpt: excerpt(line),
+                excerpt: excerpt(line, m.start, m.end),
             });
         }
     }
     result
 }
 
-fn excerpt(line: &str) -> String {
-    let trimmed = line.trim();
-    let mut out: String = trimmed.chars().take(MAX_EXCERPT_CHARS).collect();
-    if out.len() < trimmed.len() {
+/// The match with a bounded window of context. `…` marks a cut.
+fn excerpt(line: &str, start: usize, end: usize) -> String {
+    let (Some(before), Some(matched), Some(after)) =
+        (line.get(..start), line.get(start..end), line.get(end..))
+    else {
+        return String::new();
+    };
+    let before = before.trim_start();
+    let after = after.trim_end();
+
+    // Walk back from the match over at most EXCERPT_BEFORE_CHARS characters.
+    let head_start = before
+        .char_indices()
+        .rev()
+        .nth(EXCERPT_BEFORE_CHARS.saturating_sub(1))
+        .map_or(0, |(index, _)| index);
+    let tail_end = after
+        .char_indices()
+        .nth(EXCERPT_AFTER_CHARS)
+        .map_or(after.len(), |(index, _)| index);
+
+    let mut out = String::new();
+    if head_start > 0 {
+        out.push('…');
+    }
+    out.push_str(before.get(head_start..).unwrap_or(""));
+    out.push_str(matched);
+    out.push_str(after.get(..tail_end).unwrap_or(""));
+    if tail_end < after.len() {
         out.push('…');
     }
     out
@@ -126,12 +167,75 @@ mod tests {
     }
 
     #[test]
-    fn long_lines_get_a_short_excerpt() {
-        let line = format!("dns = 1.1.1.1 {}", "é".repeat(1000));
+    fn columns_of_several_matches_on_one_line() {
+        let result = scan("x.conf", "dns = é 1.1.1.1, é 1.0.0.1, 9.9.9.9");
+        let columns: Vec<_> = result.findings.iter().map(|f| f.column).collect();
+        assert_eq!(columns, [9, 20, 29]);
+    }
+
+    #[test]
+    fn excerpt_is_a_window_around_the_match() {
+        let line = format!(
+            "  {} dns = 1.1.1.1 {}  ",
+            "é".repeat(1000),
+            "ü".repeat(1000)
+        );
         let result = scan("x.conf", &line);
         let excerpt = &result.findings[0].excerpt;
-        assert_eq!(excerpt.chars().count(), MAX_EXCERPT_CHARS + 1);
-        assert!(excerpt.ends_with('…'));
+        assert!(excerpt.starts_with('…') && excerpt.ends_with('…'));
+        assert!(excerpt.contains("dns = 1.1.1.1 ü"));
+        assert_eq!(
+            excerpt.chars().count(),
+            1 + EXCERPT_BEFORE_CHARS + "1.1.1.1".len() + EXCERPT_AFTER_CHARS + 1
+        );
+    }
+
+    #[test]
+    fn excerpt_does_not_carry_the_rest_of_the_line() {
+        let result = scan(
+            "run.sh",
+            "docker run --dns 1.1.1.1 -e DB_PASSWORD=hunter2-s3cret -e API_TOKEN=abcdef img",
+        );
+        let excerpt = &result.findings[0].excerpt;
+        assert_eq!(excerpt, "docker run --dns 1.1.1.1 -e DB_PASSW…");
+        assert!(!excerpt.contains("hunter2"));
+        assert!(!excerpt.contains("API_TOKEN"));
+    }
+
+    #[test]
+    fn legacy_spellings_count_only_inside_a_setting() {
+        let result = scan(
+            "/etc/resolv.conf",
+            "nameserver 16843009\nnameserver 1.1\noptions timeout:1.1\n",
+        );
+        let texts: Vec<_> = result.findings.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(texts, ["16843009", "1.1"]);
+        assert!(
+            result
+                .findings
+                .iter()
+                .all(|f| f.confidence == Confidence::Config)
+        );
+
+        assert_eq!(
+            scan("Cargo.toml", "version = \"1.1\"\n"),
+            FileScan::default()
+        );
+        assert_eq!(
+            scan("notes.md", "nameserver 16843009\n"),
+            FileScan::default()
+        );
+    }
+
+    #[test]
+    fn late_matches_on_a_huge_line_stay_cheap() {
+        let line = format!("{} dns{}", "é".repeat(2_000_000), " 1.1.1.1".repeat(999));
+        let started = std::time::Instant::now();
+        let result = scan("x.conf", &line);
+        assert_eq!(result.findings.len(), 999);
+        assert_eq!(result.findings[998].column, 2_000_000 + 4 + 998 * 8 + 2);
+        // Quadratic counting took several seconds in a debug build.
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]
