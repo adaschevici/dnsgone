@@ -16,7 +16,7 @@
 #   archived   optional snapshot at web.archive.org or archive.ph, so the
 #              evidence survives if the original moves or is deleted
 schema = 1
-updated = "2026-12-18"
+updated = "2026-12-24"
 
 [[operator]]
 id = "cloudflare"
@@ -45,6 +45,10 @@ hostnames = [
     "mozilla.cloudflare-dns.com",
     "security.cloudflare-dns.com",
     "family.cloudflare-dns.com",
+]
+# Where Cloudflare names 1dot1dot1dot1.cloudflare-dns.com.
+sources = [
+    { url = "https://blog.cloudflare.com/enable-private-dns-with-1-1-1-1-on-android-9-pie", kind = "operator", retrieved = "2026-12-24", archived = "https://web.archive.org/web/20261208162905/https://blog.cloudflare.com/enable-private-dns-with-1-1-1-1-on-android-9-pie/" },
 ]
 
 [[operator]]
@@ -81,11 +85,25 @@ addresses = [
     # FamilyShield
     "208.67.222.123",
     "208.67.220.123",
+    "2620:119:35::123",
+    "2620:119:53::123",
+    # Sandbox (no filtering)
+    "208.67.222.2",
+    "208.67.220.2",
+    "2620:0:ccc::2",
+    "2620:0:ccd::2",
 ]
 hostnames = [
     "dns.opendns.com",
     "doh.opendns.com",
     "doh.familyshield.opendns.com",
+    "doh.sandbox.opendns.com",
+    "familyshield.opendns.com",
+    "sandbox.opendns.com",
+]
+# Cisco's own list of these addresses and DoH names.
+sources = [
+    { url = "https://umbrella.cisco.com/blog/enhancing-support-dns-encryption-with-dns-over-https", kind = "operator", retrieved = "2026-12-24", archived = "https://web.archive.org/web/20260717040347/https://umbrella.cisco.com/blog/enhancing-support-dns-encryption-with-dns-over-https" },
 ]
 
 [[operator]]
@@ -94,7 +112,21 @@ name = "Mullvad public encrypted DNS"
 status = "discontinued"
 discontinued_on = "2026-11-02"
 note = "Encrypted DNS only (DoH and DoT). Mullvad sponsors Quad9 instead."
-addresses = ["194.242.2.2"]
+addresses = [
+    # dns, adblock, base, extended, family, all
+    "194.242.2.2",
+    "194.242.2.3",
+    "194.242.2.4",
+    "194.242.2.5",
+    "194.242.2.6",
+    "194.242.2.9",
+    "2a07:e340::2",
+    "2a07:e340::3",
+    "2a07:e340::4",
+    "2a07:e340::5",
+    "2a07:e340::6",
+    "2a07:e340::9",
+]
 hostnames = [
     "dns.mullvad.net",
     "adblock.dns.mullvad.net",
@@ -104,8 +136,9 @@ hostnames = [
     "all.dns.mullvad.net",
 ]
 sources = [
-    { url = "https://mullvad.net/en/blog/2026/9/3/shutting-down-our-public-encrypted-dns-servers-and-sponsoring-quad9-instead", kind = "operator", retrieved = "2026-12-17", archived = "https://web.archive.org/web/20261214154404/https://mullvad.net/en/blog/2026/9/3/shutting-down-our-public-encrypted-dns-servers-and-sponsoring-quad9-instead" },
-    { url = "https://www.ghacks.net/2026/11/08/mullvad-dns-shutdown-quad9/", kind = "press", retrieved = "2026-12-17", archived = "https://web.archive.org/web/20261214154344/https://www.ghacks.net/2026/11/08/mullvad-dns-shutdown-quad9/" },
+    { url = "https://mullvad.net/en/blog/2026/9/3/shutting-down-our-public-encrypted-dns-servers-and-sponsoring-quad9-instead", kind = "operator", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261214154404/https://mullvad.net/en/blog/2026/9/3/shutting-down-our-public-encrypted-dns-servers-and-sponsoring-quad9-instead" },
+    { url = "https://www.ghacks.net/2026/11/08/mullvad-dns-shutdown-quad9/", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261214154344/https://www.ghacks.net/2026/11/08/mullvad-dns-shutdown-quad9/" },
+    { url = "https://mullvad.net/en/help/dns-over-https-and-dns-over-tls", kind = "operator", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261221195530/https://mullvad.net/en/help/dns-over-https-and-dns-over-tls" },
 ]
 
 [[operator]]
@@ -119,11 +152,21 @@ addresses = [
     "185.253.5.0",
     "2a0f:fc80::",
     "2a0f:fc81::",
+    # ZERO
+    "193.110.81.9",
+    "185.253.5.9",
+    "2a0f:fc80::9",
+    "2a0f:fc81::9",
+    # KIDS
+    "193.110.81.1",
+    "185.253.5.1",
+    "2a0f:fc80::1",
+    "2a0f:fc81::1",
 ]
 hostnames = ["dns0.eu", "zero.dns0.eu", "kids.dns0.eu"]
 sources = [
-    { url = "https://www.techzine.eu/news/privacy-compliance/135590/dns0-eu-shuts-down-due-to-lack-of-funds", kind = "press", retrieved = "2026-12-17", archived = "https://web.archive.org/web/20260314225534/https://www.techzine.eu/news/privacy-compliance/135590/dns0-eu-shuts-down-due-to-lack-of-funds/" },
-    { url = "https://itdaily.com/news/network/dns0-eu-shuts-down/", kind = "press", retrieved = "2026-12-18", archived = "https://web.archive.org/web/20260420103043/https://itdaily.com/news/network/dns0-eu-shuts-down/" },
+    { url = "https://www.techzine.eu/news/privacy-compliance/135590/dns0-eu-shuts-down-due-to-lack-of-funds", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20260314225534/https://www.techzine.eu/news/privacy-compliance/135590/dns0-eu-shuts-down-due-to-lack-of-funds/" },
+    { url = "https://itdaily.com/news/network/dns0-eu-shuts-down/", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20260420103043/https://itdaily.com/news/network/dns0-eu-shuts-down/" },
 ]
 
 [[withdrawal]]
@@ -133,8 +176,8 @@ effective = "2027-01-09"
 status = "announced"
 note = "Announced 2026-12-10 for 2027-01-02, then moved to 2027-01-09. Applies to clients geolocated in Belgium, including mis-geolocated addresses nearby. Cloudflare names 1.1.1.1 only and says clients get a DNS error; the error code and whether the Families addresses are included are not published. WARP and Zero Trust keep working."
 sources = [
-    { url = "https://blog.cloudflare.com/1111-withdrawal-from-belgium/", kind = "operator", retrieved = "2026-12-18", archived = "https://web.archive.org/web/20261217152528/https://blog.cloudflare.com/1111-withdrawal-from-belgium/" },
-    { url = "https://www.bleepingcomputer.com/news/security/cloudflare-to-stop-its-1111-dns-service-in-belgium-on-january-2/", kind = "press", retrieved = "2026-12-17", archived = "https://web.archive.org/web/20261216154954/https://www.bleepingcomputer.com/news/security/cloudflare-to-stop-its-1111-dns-service-in-belgium-on-january-2/" },
+    { url = "https://blog.cloudflare.com/1111-withdrawal-from-belgium/", kind = "operator", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261217152528/https://blog.cloudflare.com/1111-withdrawal-from-belgium/" },
+    { url = "https://www.bleepingcomputer.com/news/security/cloudflare-to-stop-its-1111-dns-service-in-belgium-on-january-2/", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261216154954/https://www.bleepingcomputer.com/news/security/cloudflare-to-stop-its-1111-dns-service-in-belgium-on-january-2/" },
 ]
 
 [[withdrawal]]
@@ -142,10 +185,11 @@ operator = "opendns"
 country = "BE"
 effective = "2026-12-17"
 status = "active"
-note = "Second exit. OpenDNS was already unavailable in Belgium from 2025-04-11 and returned after the order was suspended."
+note = "Second exit. OpenDNS was already unavailable in Belgium from 2025-04-11 and returned in July 2025 after the court suspended the order."
 sources = [
-    { url = "https://www.ghacks.net/2026/12/14/cisco-will-switch-off-opendns-in-belgium-on-december-17-after-cloudflares-1-1-1-1-exit/", kind = "press", retrieved = "2026-12-17", archived = "https://web.archive.org/web/20261215050925/https://www.ghacks.net/2026/12/14/cisco-will-switch-off-opendns-in-belgium-on-december-17-after-cloudflares-1-1-1-1-exit/" },
-    { url = "https://circleid.com/posts/cisco-to-withdraw-opendns-from-belgium-over-court-ordered-dns-blocking", kind = "press", retrieved = "2026-12-18", archived = "https://web.archive.org/web/20261214161328/https://circleid.com/posts/cisco-to-withdraw-opendns-from-belgium-over-court-ordered-dns-blocking" },
+    { url = "https://www.ghacks.net/2026/12/14/cisco-will-switch-off-opendns-in-belgium-on-december-17-after-cloudflares-1-1-1-1-exit/", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261215050925/https://www.ghacks.net/2026/12/14/cisco-will-switch-off-opendns-in-belgium-on-december-17-after-cloudflares-1-1-1-1-exit/" },
+    { url = "https://circleid.com/posts/cisco-to-withdraw-opendns-from-belgium-over-court-ordered-dns-blocking", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261214161328/https://circleid.com/posts/cisco-to-withdraw-opendns-from-belgium-over-court-ordered-dns-blocking" },
+    { url = "https://torrentfreak.com/opendns-quits-belgium-under-threat-of-piracy-blocks-or-fines-of-e100k-per-day-250416/", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261217160904/https://torrentfreak.com/opendns-quits-belgium-under-threat-of-piracy-blocks-or-fines-of-e100k-per-day-250416/" },
 ]
 
 [[withdrawal]]
@@ -154,8 +198,8 @@ country = "FR"
 effective = "2024-06-28"
 status = "active"
 sources = [
-    { url = "https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm", kind = "press", retrieved = "2026-12-17", archived = "https://web.archive.org/web/20261217072540/https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm" },
-    { url = "https://ipregistry.co/blog/opendns-no-longer-accessible-in-france", kind = "press", retrieved = "2026-12-18", archived = "https://web.archive.org/web/20260723144411/https://ipregistry.co/blog/opendns-no-longer-accessible-in-france/" },
+    { url = "https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261217072540/https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm" },
+    { url = "https://ipregistry.co/blog/opendns-no-longer-accessible-in-france", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20260723144411/https://ipregistry.co/blog/opendns-no-longer-accessible-in-france/" },
 ]
 
 [[withdrawal]]
@@ -163,8 +207,8 @@ operator = "quad9"
 country = "FR"
 effective = "2026-11-24"
 status = "active"
-note = "Clients get a refusal with Extended DNS Error 18 (Prohibited)."
+note = "Quad9 says every query from France is refused, from 09:00 Paris time. Press tests report Extended DNS Error 18 (Prohibited); Quad9's notice does not name the code."
 sources = [
-    { url = "https://quad9.net/news/blog/quad9-service-deactivation-in-france/", kind = "operator", retrieved = "2026-12-18", archived = "https://web.archive.org/web/20261216134559/https://quad9.net/news/blog/quad9-service-deactivation-in-france/" },
-    { url = "https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm", kind = "press", retrieved = "2026-12-17", archived = "https://web.archive.org/web/20261217072540/https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm" },
+    { url = "https://quad9.net/news/blog/quad9-service-deactivation-in-france/", kind = "operator", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261216134559/https://quad9.net/news/blog/quad9-service-deactivation-in-france/" },
+    { url = "https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261217072540/https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm" },
 ]

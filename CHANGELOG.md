@@ -18,6 +18,11 @@ All notable changes to this project are recorded here. The format follows
   France), Quad9 (France), Mullvad DNS and DNS0.EU.
 - Dataset sources carry a kind, the day they were read and an optional web
   archive snapshot.
+- Dataset reviewed on 2026-12-22: every source was opened and checked, and
+  the remaining Mullvad, DNS0.EU (ZERO, KIDS) and OpenDNS sandbox addresses
+  were added.
+- Dataset reviewed on 2026-12-24: OpenDNS addresses now cite Cisco's own
+  list, which adds the FamilyShield IPv6 addresses and two DoH names.
 - `scan --strict` for trees you do not control, and `scan --no-excerpt`.
 - `scan` reads UTF-16 files that start with a byte-order mark.
 - `scan` finds legacy IPv4 spellings (`1.1`, `0x01010101`, `1.1.1.01`,

@@ -22,7 +22,7 @@ fn list_shows_the_belgian_cutoff_before_it_happens() {
     assert!(text.contains("BE  2027-01-09  Cloudflare 1.1.1.1  starts in 23 days"));
     assert!(text.contains("FR  2026-11-24  Quad9  in effect"));
     assert!(text.contains("2606:4700:4700::1111"));
-    assert!(text.contains("source (operator, read 2026-12-18): https://blog.cloudflare.com/"));
+    assert!(text.contains("source (operator, read 2026-12-22): https://blog.cloudflare.com/"));
 }
 
 #[test]
