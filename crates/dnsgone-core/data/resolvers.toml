@@ -187,6 +187,7 @@ effective = "2026-12-17"
 status = "active"
 note = "Second exit. OpenDNS was already unavailable in Belgium from 2025-04-11 and returned in July 2025 after the court suspended the order."
 sources = [
+    { url = "https://community.cisco.com/t5/security-knowledge-base/opendns-service-unavailable-to-users-in-belgium/ta-p/5590519", kind = "operator", retrieved = "2026-12-24", archived = "https://web.archive.org/web/20261217131547/https://community.cisco.com/t5/security-knowledge-base/opendns-service-unavailable-to-users-in-belgium/ta-p/5590519" },
     { url = "https://www.ghacks.net/2026/12/14/cisco-will-switch-off-opendns-in-belgium-on-december-17-after-cloudflares-1-1-1-1-exit/", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261215050925/https://www.ghacks.net/2026/12/14/cisco-will-switch-off-opendns-in-belgium-on-december-17-after-cloudflares-1-1-1-1-exit/" },
     { url = "https://circleid.com/posts/cisco-to-withdraw-opendns-from-belgium-over-court-ordered-dns-blocking", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261214161328/https://circleid.com/posts/cisco-to-withdraw-opendns-from-belgium-over-court-ordered-dns-blocking" },
     { url = "https://torrentfreak.com/opendns-quits-belgium-under-threat-of-piracy-blocks-or-fines-of-e100k-per-day-250416/", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261217160904/https://torrentfreak.com/opendns-quits-belgium-under-threat-of-piracy-blocks-or-fines-of-e100k-per-day-250416/" },
@@ -197,7 +198,9 @@ operator = "opendns"
 country = "FR"
 effective = "2024-06-28"
 status = "active"
+note = "Cisco's notice covers France and certain French territories. It also named Portugal, which is not listed here."
 sources = [
+    { url = "https://support.opendns.com/hc/en-us/articles/27951404269204-OpenDNS-Service-Not-Available-To-Users-In-France-and-Portugal", kind = "operator", retrieved = "2026-12-24", archived = "https://web.archive.org/web/20240703050647/https://support.opendns.com/hc/en-us/articles/27951404269204-OpenDNS-Service-Not-Available-To-Users-In-France-and-Portugal" },
     { url = "https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261217072540/https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm" },
     { url = "https://ipregistry.co/blog/opendns-no-longer-accessible-in-france", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20260723144411/https://ipregistry.co/blog/opendns-no-longer-accessible-in-france/" },
 ]
