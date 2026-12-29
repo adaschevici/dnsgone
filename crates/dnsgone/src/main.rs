@@ -2,13 +2,17 @@
 //! withdrawn from your country.
 //!
 //! Data goes to stdout, diagnostics to stderr.
-//! Exit codes: 0 success or nothing found, 1 findings, 2 usage or internal
-//! error, 3 incomplete (nothing found, but not everything could be checked).
+//! Exit codes: 0 success, nothing found or not affected; 1 findings or
+//! affected now; 2 usage or internal error; 3 incomplete or inconclusive
+//! (nothing found, but no all-clear can be given).
 
+mod check;
 mod cli;
 mod list;
+mod probe;
 mod render;
 mod scan;
+mod sysdns;
 mod walk;
 
 use std::io::{self, Write};
@@ -17,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use dnsgone_core::{Dataset, Date};
+use dnsgone_core::{Dataset, Date, Verdict};
 
 use crate::cli::{Cli, Command};
 
@@ -62,6 +66,35 @@ fn run(cli: &Cli) -> Result<u8> {
             }
             out.flush()?;
             Ok(EXIT_OK)
+        }
+        Command::Check(args) => {
+            let today = match args.as_of {
+                Some(date) => date,
+                None => today_utc()?,
+            };
+            let report = check::run(&dataset, today, args, &check::Host)?;
+            let code = match report.assessment.verdict {
+                Verdict::AffectedNow => EXIT_FINDINGS,
+                Verdict::Inconclusive => EXIT_INCOMPLETE,
+                Verdict::AffectedFrom { .. } | Verdict::AtRisk | Verdict::NotAffected => EXIT_OK,
+            };
+            let write = || -> Result<()> {
+                let mut out = io::stdout().lock();
+                if args.json {
+                    serde_json::to_writer_pretty(&mut out, &report)?;
+                    writeln!(out)?;
+                } else {
+                    check::write_human(&mut out, &report)?;
+                }
+                out.flush()?;
+                Ok(())
+            };
+            match write() {
+                Ok(()) => Ok(code),
+                // As with scan: the verdict does not depend on the reader.
+                Err(err) if is_broken_pipe(&err) => Ok(code),
+                Err(err) => Err(err),
+            }
         }
         Command::Scan(args) => {
             let today = match args.as_of {

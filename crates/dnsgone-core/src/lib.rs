@@ -9,6 +9,7 @@ pub mod dataset;
 pub mod date;
 pub mod extract;
 pub mod scan;
+pub mod verdict;
 
 pub use classify::Confidence;
 pub use dataset::{
@@ -18,3 +19,4 @@ pub use dataset::{
 pub use date::{Date, DateError};
 pub use extract::{MatchKind, Matcher};
 pub use scan::{FileScan, Finding, scan_text};
+pub use verdict::{Assessment, Evidence, ProbeObservation, ProbeResult, Verdict, assess};

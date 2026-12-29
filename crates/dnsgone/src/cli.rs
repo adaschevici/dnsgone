@@ -1,5 +1,6 @@
 //! Command-line definition.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -20,6 +21,16 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Check whether this machine is set to use a withdrawn resolver.
+    ///
+    /// Reads the system resolver list. Unless --offline is given, it then
+    /// sends one DNS query for example.com to each configured resolver that
+    /// is known to have left a country, and says so first. Nothing else is
+    /// contacted and nothing is changed.
+    ///
+    /// Exits with 1 when affected now, and with 3 when no all-clear can be
+    /// given.
+    Check(CheckArgs),
     /// Print the built-in list of resolver withdrawals. Uses no network.
     List(ListArgs),
     /// Find withdrawn resolvers hardcoded in files. Reads only; no network.
@@ -27,6 +38,31 @@ pub enum Command {
     /// Exits with 1 when something at or above --fail-on is found, and with
     /// 3 when nothing was found but part of the tree could not be checked.
     Scan(ScanArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    /// The country this machine is in (ISO 3166-1 alpha-2, e.g. BE). Without
+    /// it, only a probe can tell whether a resolver serves you.
+    #[arg(long, value_name = "CC", value_parser = parse_country)]
+    pub country: Option<String>,
+
+    /// Evaluate as if today were this date (YYYY-MM-DD). Default: today, UTC.
+    #[arg(long, value_name = "DATE", value_parser = parse_date)]
+    pub as_of: Option<Date>,
+
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Send nothing over the network; judge by the dataset alone.
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Check these resolver addresses instead of the system list, for
+    /// example the upstream set on your router. Can be repeated.
+    #[arg(long, value_name = "ADDRESS")]
+    pub resolver: Vec<IpAddr>,
 }
 
 #[derive(Debug, Args)]

@@ -1,0 +1,638 @@
+//! One DNS query to one resolver, to see whether it serves this network.
+//!
+//! The query is always for the same neutral name, never for a name taken
+//! from the user's files or history. It goes over UDP with a random ID from
+//! an OS-chosen port, and over TCP only if the resolver says the answer was
+//! truncated. Everything has a timeout and a fixed number of attempts, so a
+//! run sends at most a handful of packets per resolver.
+//!
+//! The response is untrusted. It is used only if it is a response, carries
+//! the ID and the question that were sent, and parses; anything else is
+//! ignored as if it had not arrived. No name compression pointer is ever
+//! followed, because only the header, the question and the OPT record are
+//! read.
+
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use dnsgone_core::ProbeResult;
+use domain::base::iana::{Class, Rcode, Rtype};
+use domain::base::opt::exterr::ExtendedError;
+use domain::base::{Message, MessageBuilder, Name};
+use serde::Serialize;
+
+/// The name every probe asks for. It is reserved for documentation
+/// (RFC 2606), resolves everywhere, and reveals nothing about the user.
+pub const PROBE_NAME: &str = "example.com";
+
+/// The port resolvers listen on.
+pub const DNS_PORT: u16 = 53;
+
+/// How long to wait for each attempt.
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+/// UDP attempts per resolver: one query and one retry.
+const UDP_ATTEMPTS: u32 = 2;
+
+/// Largest UDP answer asked for (EDNS), the value recommended to avoid
+/// fragmentation. The receive buffer is a little larger.
+const UDP_PAYLOAD: u16 = 1232;
+const UDP_BUFFER: usize = 2048;
+
+/// Datagrams looked at per attempt before giving up, so that a flood of
+/// junk cannot keep a probe busy until the timeout.
+const MAX_DATAGRAMS: u32 = 8;
+
+/// Extended DNS Errors (RFC 8914) that mean "answered, on purpose, with no
+/// service": Blocked, Censored, Filtered, Prohibited.
+const POLICY_ERRORS: [u16; 4] = [15, 16, 17, 18];
+
+/// Extended errors reported per answer.
+const MAX_EXTENDED_ERRORS: usize = 8;
+
+/// What a resolver said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Answer {
+    /// Response code, as text: `NOERROR`, `REFUSED`, ...
+    pub rcode: String,
+    /// Number of answer records.
+    pub answers: u16,
+    /// Extended DNS Error codes (RFC 8914), if any.
+    pub extended_errors: Vec<u16>,
+    /// `udp` or `tcp`.
+    pub transport: &'static str,
+}
+
+/// What happened to a probe, for people and for `--json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Detail {
+    /// A valid response arrived.
+    Answer(Answer),
+    /// Nothing valid arrived in time.
+    Timeout,
+    /// The query could not be sent or the connection failed.
+    NetworkError {
+        /// The operating system's description.
+        message: String,
+    },
+}
+
+/// The outcome of probing one resolver address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProbeReport {
+    /// The resolver that was asked.
+    pub address: IpAddr,
+    /// The conclusion.
+    pub result: ProbeResult,
+    /// What it rests on.
+    pub detail: Detail,
+}
+
+/// Why a datagram was not accepted as the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejected {
+    /// Not parseable as a DNS message.
+    Malformed,
+    /// A query, not a response.
+    NotAResponse,
+    /// The ID differs from the one sent.
+    WrongId,
+    /// The question differs from the one sent.
+    WrongQuestion,
+}
+
+/// A response that passed validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parsed {
+    rcode: Rcode,
+    answers: u16,
+    extended_errors: Vec<u16>,
+    truncated: bool,
+}
+
+/// Builds the probe query: `example.com. IN A`, recursion desired, with an
+/// EDNS record so the resolver can attach an Extended DNS Error. No EDNS
+/// Client Subnet option is sent.
+pub fn build_query(id: u16) -> io::Result<Vec<u8>> {
+    fn invalid<E>(_: E) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, "cannot build the DNS query")
+    }
+    let name = Name::<Vec<u8>>::from_str(PROBE_NAME).map_err(invalid)?;
+    let mut builder = MessageBuilder::new_vec();
+    builder.header_mut().set_id(id);
+    builder.header_mut().set_rd(true);
+    let mut question = builder.question();
+    question.push((name, Rtype::A)).map_err(invalid)?;
+    let mut additional = question.additional();
+    additional
+        .opt(|opt| {
+            opt.set_udp_payload_size(UDP_PAYLOAD);
+            Ok(())
+        })
+        .map_err(invalid)?;
+    Ok(additional.finish())
+}
+
+/// Validates `bytes` as the response to the query with this `id`.
+pub fn parse_response(id: u16, bytes: &[u8]) -> Result<Parsed, Rejected> {
+    let message = Message::from_octets(bytes).map_err(|_| Rejected::Malformed)?;
+    let header = message.header();
+    if !header.qr() {
+        return Err(Rejected::NotAResponse);
+    }
+    if header.id() != id {
+        return Err(Rejected::WrongId);
+    }
+    let question = message
+        .sole_question()
+        .map_err(|_| Rejected::WrongQuestion)?;
+    let expected = Name::<Vec<u8>>::from_str(PROBE_NAME).map_err(|_| Rejected::Malformed)?;
+    if question.qtype() != Rtype::A
+        || question.qclass() != Class::IN
+        || question.qname() != &expected
+    {
+        return Err(Rejected::WrongQuestion);
+    }
+
+    let mut rcode = header.rcode();
+    let mut extended_errors = Vec::new();
+    if let Some(opt) = message.opt() {
+        // The OPT record carries the upper bits of the response code.
+        rcode = opt.rcode(header).rcode();
+        for error in opt.opt().iter::<ExtendedError<_>>().flatten() {
+            if extended_errors.len() >= MAX_EXTENDED_ERRORS {
+                break;
+            }
+            extended_errors.push(u16::from(error.code()));
+        }
+    }
+    Ok(Parsed {
+        rcode,
+        answers: message.header_counts().ancount(),
+        extended_errors,
+        truncated: header.tc(),
+    })
+}
+
+/// Decides what an answer means for "does this resolver serve me".
+///
+/// A refusal, a server failure or a policy error is "not serving". A normal
+/// answer is "serving". Anything else, such as NXDOMAIN for a name that
+/// exists, is not what a resolver that left a country sends. It is more
+/// likely a captive portal or a network that intercepts DNS, so it is
+/// reported as no usable answer instead of a verdict.
+pub fn classify(parsed: &Parsed) -> ProbeResult {
+    let policy = parsed
+        .extended_errors
+        .iter()
+        .any(|code| POLICY_ERRORS.contains(code));
+    if policy || parsed.rcode == Rcode::REFUSED || parsed.rcode == Rcode::SERVFAIL {
+        ProbeResult::NotServing
+    } else if parsed.rcode == Rcode::NOERROR {
+        ProbeResult::Serving
+    } else {
+        ProbeResult::NoAnswer
+    }
+}
+
+/// Sends the probe query to `target` and reports what came back.
+pub fn probe(target: SocketAddr) -> ProbeReport {
+    let (result, detail) = match exchange(target) {
+        Ok(Some((parsed, transport))) => (
+            classify(&parsed),
+            Detail::Answer(Answer {
+                rcode: parsed.rcode.to_string(),
+                answers: parsed.answers,
+                extended_errors: parsed.extended_errors,
+                transport,
+            }),
+        ),
+        Ok(None) => (ProbeResult::NoAnswer, Detail::Timeout),
+        Err(err) => (
+            ProbeResult::NoAnswer,
+            Detail::NetworkError {
+                message: err.to_string(),
+            },
+        ),
+    };
+    ProbeReport {
+        address: target.ip(),
+        result,
+        detail,
+    }
+}
+
+fn random_id() -> io::Result<u16> {
+    let mut bytes = [0u8; 2];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(u16::from_be_bytes(bytes))
+}
+
+fn is_timeout(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// `Ok(None)` means nothing valid arrived in time.
+fn exchange(target: SocketAddr) -> io::Result<Option<(Parsed, &'static str)>> {
+    let local: SocketAddr = match target {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    for _ in 0..UDP_ATTEMPTS {
+        // A new socket per attempt: a new source port and a new ID.
+        let socket = UdpSocket::bind(local)?;
+        // Connected, so the kernel drops datagrams from any other address.
+        socket.connect(target)?;
+        let id = random_id()?;
+        socket.send(&build_query(id)?)?;
+        match receive_udp(&socket, id)? {
+            Some(parsed) if parsed.truncated => {
+                return exchange_tcp(target).map(|parsed| parsed.map(|p| (p, "tcp")));
+            }
+            Some(parsed) => return Ok(Some((parsed, "udp"))),
+            None => {}
+        }
+    }
+    Ok(None)
+}
+
+fn receive_udp(socket: &UdpSocket, id: u16) -> io::Result<Option<Parsed>> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut buffer = [0u8; UDP_BUFFER];
+    for _ in 0..MAX_DATAGRAMS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        socket.set_read_timeout(Some(remaining))?;
+        let length = match socket.recv(&mut buffer) {
+            Ok(length) => length,
+            Err(err) if is_timeout(&err) => break,
+            Err(err) => return Err(err),
+        };
+        // Anything that is not the answer to this query is ignored.
+        if let Some(bytes) = buffer.get(..length)
+            && let Ok(parsed) = parse_response(id, bytes)
+        {
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
+fn exchange_tcp(target: SocketAddr) -> io::Result<Option<Parsed>> {
+    let id = random_id()?;
+    let query = build_query(id)?;
+    let Ok(length) = u16::try_from(query.len()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "query too long",
+        ));
+    };
+    let mut stream = match TcpStream::connect_timeout(&target, TIMEOUT) {
+        Ok(stream) => stream,
+        Err(err) if is_timeout(&err) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+
+    let mut framed = Vec::with_capacity(query.len().saturating_add(2));
+    framed.extend_from_slice(&length.to_be_bytes());
+    framed.extend_from_slice(&query);
+    let read = |stream: &mut TcpStream| -> io::Result<Vec<u8>> {
+        stream.write_all(&framed)?;
+        let mut prefix = [0u8; 2];
+        stream.read_exact(&mut prefix)?;
+        // The length prefix bounds the allocation at 65,535 bytes.
+        let mut body = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
+        stream.read_exact(&mut body)?;
+        Ok(body)
+    };
+    match read(&mut stream) {
+        Ok(body) => Ok(parse_response(id, &body).ok()),
+        Err(err) if is_timeout(&err) || err.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// Builds a response to `query` with the given code and extended errors.
+    fn response(query: &[u8], rcode: Rcode, extended: &[u16], answers: bool) -> Vec<u8> {
+        let query = Message::from_octets(query).unwrap();
+        let mut answer = MessageBuilder::new_vec()
+            .start_answer(&query, rcode)
+            .unwrap();
+        if answers {
+            let name = Name::<Vec<u8>>::from_str(PROBE_NAME).unwrap();
+            answer
+                .push((
+                    name,
+                    60,
+                    domain::rdata::A::new(Ipv4Addr::new(93, 184, 215, 14)),
+                ))
+                .unwrap();
+        }
+        let mut additional = answer.additional();
+        additional
+            .opt(|opt| {
+                opt.set_udp_payload_size(UDP_PAYLOAD);
+                for code in extended {
+                    opt.push(&ExtendedError::<Vec<u8>>::new((*code).into(), None).unwrap())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        additional.finish()
+    }
+
+    fn id_of(query: &[u8]) -> u16 {
+        u16::from_be_bytes([query[0], query[1]])
+    }
+
+    /// A UDP server on 127.0.0.1 that answers each datagram with whatever
+    /// `reply` returns for it.
+    fn udp_server(
+        replies: usize,
+        reply: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + 'static,
+    ) -> SocketAddr {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            for _ in 0..replies {
+                let Ok((length, peer)) = socket.recv_from(&mut buffer) else {
+                    return;
+                };
+                for datagram in reply(&buffer[..length]) {
+                    let _ = socket.send_to(&datagram, peer);
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn the_query_is_minimal_and_carries_no_client_subnet() {
+        let query = build_query(0xbeef).unwrap();
+        let message = Message::from_octets(query.as_slice()).unwrap();
+        assert_eq!(message.header().id(), 0xbeef);
+        assert!(message.header().rd());
+        assert!(!message.header().qr());
+        let question = message.sole_question().unwrap();
+        assert_eq!(question.qname().to_string(), PROBE_NAME);
+        assert_eq!(question.qtype(), Rtype::A);
+        let opt = message.opt().unwrap();
+        assert_eq!(opt.udp_payload_size(), UDP_PAYLOAD);
+        // No EDNS options at all, so in particular no Client Subnet.
+        assert_eq!(
+            opt.opt()
+                .iter::<domain::base::opt::AllOptData<_, _>>()
+                .count(),
+            0
+        );
+        assert_eq!(query.len(), 40);
+    }
+
+    #[test]
+    fn a_normal_answer_means_serving() {
+        let target = udp_server(1, |q| vec![response(q, Rcode::NOERROR, &[], true)]);
+        let report = probe(target);
+        assert_eq!(report.result, ProbeResult::Serving);
+        assert_eq!(
+            report.detail,
+            Detail::Answer(Answer {
+                rcode: "NOERROR".to_owned(),
+                answers: 1,
+                extended_errors: vec![],
+                transport: "udp",
+            })
+        );
+    }
+
+    #[test]
+    fn refusals_failures_and_policy_errors_mean_not_serving() {
+        for (rcode, extended) in [
+            (Rcode::REFUSED, vec![18]),
+            (Rcode::REFUSED, vec![]),
+            (Rcode::SERVFAIL, vec![]),
+            (Rcode::NXDOMAIN, vec![15]),
+            // An empty "success" that says it was censored is not service.
+            (Rcode::NOERROR, vec![16]),
+        ] {
+            let ext = extended.clone();
+            let target = udp_server(1, move |q| vec![response(q, rcode, &ext, false)]);
+            let report = probe(target);
+            assert_eq!(
+                report.result,
+                ProbeResult::NotServing,
+                "{rcode} {extended:?}"
+            );
+            let Detail::Answer(answer) = report.detail else {
+                panic!("expected an answer");
+            };
+            assert_eq!(answer.rcode, rcode.to_string());
+            assert_eq!(answer.extended_errors, extended);
+        }
+    }
+
+    #[test]
+    fn an_unexpected_response_code_is_not_a_verdict() {
+        // What a network that intercepts DNS might send.
+        for rcode in [Rcode::NXDOMAIN, Rcode::FORMERR, Rcode::NOTIMP] {
+            let target = udp_server(1, move |q| vec![response(q, rcode, &[], false)]);
+            let report = probe(target);
+            assert_eq!(report.result, ProbeResult::NoAnswer, "{rcode}");
+            assert!(matches!(report.detail, Detail::Answer(_)));
+        }
+    }
+
+    #[test]
+    fn an_unrelated_extended_error_does_not_change_a_normal_answer() {
+        // 3 is "Stale Answer".
+        let target = udp_server(1, |q| vec![response(q, Rcode::NOERROR, &[3], true)]);
+        assert_eq!(probe(target).result, ProbeResult::Serving);
+    }
+
+    #[test]
+    fn forged_and_broken_datagrams_are_ignored_until_the_real_answer() {
+        let target = udp_server(1, |q| {
+            let mut wrong_id = response(q, Rcode::REFUSED, &[18], false);
+            wrong_id[0] ^= 0xff;
+            let mut echoed_query = q.to_vec();
+            echoed_query[0] = q[0];
+            // Same ID, but the question is for another name.
+            let mut other = build_query(id_of(q)).unwrap();
+            other[2] |= 0x80; // QR
+            other[13] = b'X';
+            vec![
+                wrong_id,
+                echoed_query,
+                other,
+                vec![],
+                vec![0xff; 11],
+                vec![0u8; 2048],
+                response(q, Rcode::NOERROR, &[], true),
+            ]
+        });
+        let report = probe(target);
+        assert_eq!(report.result, ProbeResult::Serving, "{report:?}");
+    }
+
+    #[test]
+    fn only_junk_is_no_answer_and_does_not_take_forever() {
+        let started = Instant::now();
+        let target = udp_server(2, |q| {
+            let mut wrong_id = response(q, Rcode::REFUSED, &[18], false);
+            wrong_id[1] ^= 0x01;
+            vec![wrong_id; 50]
+        });
+        let report = probe(target);
+        assert_eq!(report.result, ProbeResult::NoAnswer);
+        assert_eq!(report.detail, Detail::Timeout);
+        // Two attempts of eight datagrams each, not two full timeouts.
+        assert!(started.elapsed() < TIMEOUT);
+    }
+
+    #[test]
+    fn silence_is_a_timeout_after_two_attempts() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = socket.local_addr().unwrap();
+        let started = Instant::now();
+        let report = probe(target);
+        assert_eq!(report.result, ProbeResult::NoAnswer);
+        assert_eq!(report.detail, Detail::Timeout);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= TIMEOUT * UDP_ATTEMPTS, "{elapsed:?}");
+        assert!(elapsed < TIMEOUT * (UDP_ATTEMPTS + 1), "{elapsed:?}");
+        // Exactly two queries were sent, with different IDs.
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buffer = [0u8; 512];
+        let mut ids = Vec::new();
+        while let Ok(length) = socket.recv(&mut buffer) {
+            ids.push(id_of(&buffer[..length]));
+        }
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn a_closed_port_is_a_network_error_or_timeout_not_a_verdict() {
+        // Bind and drop to get a port that is very likely closed.
+        let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let report = probe(target);
+        assert_eq!(report.result, ProbeResult::NoAnswer);
+        assert!(!matches!(report.detail, Detail::Answer(_)));
+    }
+
+    #[test]
+    fn a_truncated_answer_is_retried_over_tcp() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // UDP and TCP on the same port, like a real resolver.
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            let (length, peer) = udp.recv_from(&mut buffer).unwrap();
+            let mut truncated = response(&buffer[..length], Rcode::NOERROR, &[], false);
+            truncated[2] |= 0x02; // TC
+            udp.send_to(&truncated, peer).unwrap();
+        });
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut prefix = [0u8; 2];
+            stream.read_exact(&mut prefix).unwrap();
+            let mut query = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
+            stream.read_exact(&mut query).unwrap();
+            let answer = response(&query, Rcode::REFUSED, &[18], false);
+            let length = u16::try_from(answer.len()).unwrap();
+            stream.write_all(&length.to_be_bytes()).unwrap();
+            stream.write_all(&answer).unwrap();
+        });
+        let report = probe((Ipv4Addr::LOCALHOST, port).into());
+        assert_eq!(report.result, ProbeResult::NotServing);
+        assert_eq!(
+            report.detail,
+            Detail::Answer(Answer {
+                rcode: "REFUSED".to_owned(),
+                answers: 0,
+                extended_errors: vec![18],
+                transport: "tcp",
+            })
+        );
+    }
+
+    #[test]
+    fn a_tcp_answer_that_lies_about_its_length_is_no_answer() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            let (length, peer) = udp.recv_from(&mut buffer).unwrap();
+            let mut truncated = response(&buffer[..length], Rcode::NOERROR, &[], false);
+            truncated[2] |= 0x02;
+            udp.send_to(&truncated, peer).unwrap();
+        });
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Promise 65,535 bytes, send three, close.
+            stream.write_all(&[0xff, 0xff, 1, 2, 3]).unwrap();
+        });
+        let report = probe((Ipv4Addr::LOCALHOST, port).into());
+        assert_eq!(report.result, ProbeResult::NoAnswer);
+    }
+
+    #[test]
+    fn parse_response_rejects_what_it_should() {
+        let query = build_query(7).unwrap();
+        let good = response(&query, Rcode::NOERROR, &[], true);
+        assert!(parse_response(7, &good).is_ok());
+        assert_eq!(parse_response(8, &good), Err(Rejected::WrongId));
+        assert_eq!(parse_response(7, &query), Err(Rejected::NotAResponse));
+        assert_eq!(parse_response(7, &[]), Err(Rejected::Malformed));
+        assert_eq!(parse_response(7, &good[..5]), Err(Rejected::Malformed));
+        // Header only, with QR set and no question.
+        let mut header_only = good[..12].to_vec();
+        header_only[4..12].fill(0);
+        assert_eq!(
+            parse_response(7, &header_only),
+            Err(Rejected::WrongQuestion)
+        );
+        // Cut anywhere, it never panics.
+        for cut in 0..good.len() {
+            let _ = parse_response(7, &good[..cut]);
+        }
+        // The name is compared ignoring case (resolvers may echo 0x20 case).
+        let mut upper = good.clone();
+        upper[13] = b'E';
+        assert!(parse_response(7, &upper).is_ok());
+    }
+
+    #[test]
+    fn many_extended_errors_are_capped() {
+        let query = build_query(7).unwrap();
+        let codes: Vec<u16> = (0..40).collect();
+        let bytes = response(&query, Rcode::REFUSED, &codes, false);
+        let parsed = parse_response(7, &bytes).unwrap();
+        assert_eq!(parsed.extended_errors.len(), MAX_EXTENDED_ERRORS);
+    }
+}

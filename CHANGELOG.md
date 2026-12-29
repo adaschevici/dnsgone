@@ -8,6 +8,11 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `dnsgone check`, first version: reads the system resolver list (Linux,
+  macOS, other Unix), probes configured resolvers that have left a country
+  with one DNS query each, and gives one verdict. Supports `--country`,
+  `--as-of`, `--json`, `--offline` and `--resolver`. Country detection and
+  seeing through a router are not implemented yet.
 - `dnsgone scan`: finds withdrawn resolvers hardcoded in files and
   directories, tells settings from mentions, and exits with 1 on findings.
   Supports `--country`, `--as-of`, `--json`, `--fail-on` and `--no-ignore`.

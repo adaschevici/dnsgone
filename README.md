@@ -8,8 +8,8 @@ after court orders, and others have shut down. Devices and configs that
 hardcode them fail without an obvious explanation. `dnsgone` keeps a dated,
 sourced list of those withdrawals and tells you what applies to you.
 
-Status: early. `list` and `scan` work today. `check` (am I affected on this
-network) is in progress.
+Status: early. `list`, `scan` and a first version of `check` work today.
+`check` does not yet detect your country or see through a router; see below.
 
 ## What it will and will not do
 
@@ -17,6 +17,10 @@ network) is in progress.
 - It needs no administrator rights.
 - It sends no telemetry and has no update check.
 - `list` and `scan` use no network at all.
+- `check` sends at most one DNS query for `example.com` to each resolver
+  your machine is already set to use, and only to resolvers that are known
+  to have left a country. It prints the addresses before it sends anything,
+  and `--offline` sends nothing.
 
 ## Install
 
@@ -28,6 +32,64 @@ cargo install --locked --path crates/dnsgone
 ```
 
 ## Usage
+
+### Am I affected
+
+```sh
+dnsgone check --country BE        # this machine, in Belgium
+dnsgone check                     # no country: only a probe can tell
+dnsgone check --offline --country BE          # send nothing
+dnsgone check --resolver 1.1.1.1 --country BE # what my router uses
+dnsgone check --json
+```
+
+```text
+Verdict: AFFECTED FROM 2027-01-09 (in 14 days)
+
+Country: BE (from --country)
+Resolvers this machine is set to use (from /etc/resolv.conf):
+  1.1.1.1  Cloudflare 1.1.1.1
+      stops serving BE on 2027-01-09, in 14 days
+      probe: serving (NOERROR over udp)
+
+Replace the resolver before that date. `dnsgone list` shows which resolvers
+have left which country.
+```
+
+| Verdict | Meaning | Exit code |
+| --- | --- | --- |
+| Affected now | A configured resolver does not serve you today | 1 |
+| Affected from DATE | A configured resolver leaves your country on that day | 0 |
+| At risk | Listed as withdrawn from your country, yet it still answers here | 0 |
+| Not affected | No configured resolver is known to be withdrawn here | 0 |
+| Inconclusive | Part of the picture is missing, so there is no all-clear | 3 |
+
+How it decides:
+
+1. It reads the resolver list from `/etc/resolv.conf`, or on Linux with
+   systemd-resolved from `/run/systemd/resolve/resolv.conf`. No command is
+   run. On Windows, pass the addresses with `--resolver` for now.
+2. For each configured resolver that is known to have left a country, it
+   sends one DNS query for `example.com` over UDP (TCP if the answer is
+   truncated), with a 3 second timeout and one retry. A refusal, a server
+   failure or an Extended DNS Error 15 to 18 counts as "not serving".
+3. It combines both with the dataset and the date. The worst resolver
+   decides.
+
+What it cannot see yet:
+
+- **Your country.** Pass `--country`. Without it, the dataset is not applied
+  and only a probe result counts.
+- **What your router forwards to.** If the list holds only a local address
+  such as `192.168.1.1`, the verdict is "Inconclusive", never "Not
+  affected". Look up the upstream on your router and pass it with
+  `--resolver`.
+- Resolvers set per interface or per VPN, and DNS settings inside a browser.
+
+A timeout proves nothing, because a network that blocks outbound DNS looks
+the same, so it never turns into "not serving". Privacy: the probed
+resolver sees your public IP address and a query for `example.com`, exactly
+as it does for every lookup your machine already sends it.
 
 ### Find hardcoded resolvers
 
@@ -114,8 +176,9 @@ dnsgone list --as-of 2027-01-09   # as if it were that day
 dnsgone list --json               # machine-readable
 ```
 
-Exit codes: `0` success or nothing found, `1` findings, `2` usage or internal
-error, `3` nothing found but the scan was incomplete. Data goes to stdout,
+Exit codes: `0` success, nothing found or not affected; `1` findings or
+affected now; `2` usage or internal error; `3` nothing found but the scan
+was incomplete, or the check was inconclusive. Data goes to stdout,
 diagnostics to stderr.
 
 ## The dataset
