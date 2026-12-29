@@ -27,19 +27,25 @@ limits are listed below.
 
 ## Install
 
-dnsgone is not on crates.io yet. Until the first release, build it from a
-checkout of this repository:
+With a Rust toolchain (1.97 or newer):
 
 ```sh
-cargo install --locked --path crates/dnsgone
+cargo install --locked dnsgone
 ```
 
-This needs a C compiler, because the TLS library used by
-`--detect-country` contains C and assembly code. To build without it, and
-without any HTTPS or TLS code at all:
+Or download a binary for Linux, macOS or Windows from the
+[releases page](https://github.com/adaschevici/dnsgone/releases). Each
+release carries a `SHA256SUMS` file and a build provenance attestation;
+[SECURITY.md](SECURITY.md) explains how to check both. The binaries are not
+signed with an Apple or Microsoft certificate, so macOS Gatekeeper and
+Windows SmartScreen will warn on first run.
+
+Building from source with `cargo install` needs a C compiler, because the
+TLS library used by `--detect-country` contains C and assembly code. To
+build without it, and without any HTTPS or TLS code at all:
 
 ```sh
-cargo install --locked --no-default-features --path crates/dnsgone
+cargo install --locked --no-default-features dnsgone
 ```
 
 Everything except `--detect-country` works the same in that build.

@@ -6,6 +6,10 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-29
+
+First release.
+
 ### Security
 
 - A DNS answer over TCP now has one time limit for the whole exchange. A
@@ -25,7 +29,8 @@ All notable changes to this project are recorded here. The format follows
 - `SECURITY.md`, and a release workflow that builds binaries for Linux,
   macOS and Windows with a fixed compiler, writes `SHA256SUMS`, a build
   provenance attestation and third-party licence notices, and creates a
-  draft release.
+  draft release. It first runs the whole CI workflow on the tagged commit
+  and refuses a tag that is not on `main`.
 - `dnsgone check` sees through a router: a local resolver is asked what it
   forwards to, using Akamai's "who asked" name and the test names that
   Quad9 and Cisco document, and is then judged like the operator behind

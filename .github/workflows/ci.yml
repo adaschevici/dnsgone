@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The Release workflow runs all of this on the tagged commit before it
+  # builds anything.
+  workflow_call:
 
 # Read-only token; no job needs more.
 permissions:
