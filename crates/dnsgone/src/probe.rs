@@ -491,10 +491,17 @@ mod tests {
             .unwrap();
         thread::spawn(move || {
             let mut buffer = [0u8; 2048];
-            for _ in 0..replies {
-                let Ok((length, peer)) = socket.recv_from(&mut buffer) else {
-                    return;
+            let mut served = 0;
+            while served < replies {
+                let (length, peer) = match socket.recv_from(&mut buffer) {
+                    Ok(received) => received,
+                    // Windows reports a datagram that was sent to a socket
+                    // the client had already closed as an error on the
+                    // next receive. It says nothing about the next query.
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => return,
                 };
+                served += 1;
                 for datagram in reply(&buffer[..length]) {
                     let _ = socket.send_to(&datagram, peer);
                 }
