@@ -375,6 +375,32 @@ fn receive_udp(
     Ok(None)
 }
 
+/// Fills `buffer` from `stream`, giving up with a timeout error once
+/// `deadline` has passed, however the bytes are spread over time.
+fn read_exact_until(
+    stream: &mut TcpStream,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut filled = 0;
+    while let Some(rest) = buffer.get_mut(filled..)
+        && !rest.is_empty()
+    {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(rest) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => filled = filled.saturating_add(count),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn exchange_tcp(target: SocketAddr, name: &str, qtype: Rtype) -> io::Result<Option<Parsed>> {
     let id = random_id()?;
     let query = build_query_for(id, name, qtype)?;
@@ -389,7 +415,9 @@ fn exchange_tcp(target: SocketAddr, name: &str, qtype: Rtype) -> io::Result<Opti
         Err(err) if is_timeout(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
-    stream.set_read_timeout(Some(TIMEOUT))?;
+    // One time limit for the whole exchange. A timeout per read would let a
+    // server that sends a byte every few seconds hold the probe for hours.
+    let deadline = Instant::now() + TIMEOUT;
     stream.set_write_timeout(Some(TIMEOUT))?;
 
     let mut framed = Vec::with_capacity(query.len().saturating_add(2));
@@ -398,10 +426,10 @@ fn exchange_tcp(target: SocketAddr, name: &str, qtype: Rtype) -> io::Result<Opti
     let read = |stream: &mut TcpStream| -> io::Result<Vec<u8>> {
         stream.write_all(&framed)?;
         let mut prefix = [0u8; 2];
-        stream.read_exact(&mut prefix)?;
+        read_exact_until(stream, &mut prefix, deadline)?;
         // The length prefix bounds the allocation at 65,535 bytes.
         let mut body = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
-        stream.read_exact(&mut body)?;
+        read_exact_until(stream, &mut body, deadline)?;
         Ok(body)
     };
     match read(&mut stream) {
@@ -690,6 +718,73 @@ mod tests {
         assert_eq!(report.result, ProbeResult::NoAnswer);
     }
 
+    /// A server that says "truncated" over UDP and then behaves as `tcp`
+    /// says over TCP.
+    fn truncating_server(tcp: impl FnOnce(TcpStream) + Send + 'static) -> SocketAddr {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            let (length, peer) = udp.recv_from(&mut buffer).unwrap();
+            let mut truncated = response(&buffer[..length], Rcode::NOERROR, &[], false);
+            truncated[2] |= 0x02;
+            udp.send_to(&truncated, peer).unwrap();
+        });
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            tcp(stream);
+        });
+        (Ipv4Addr::LOCALHOST, port).into()
+    }
+
+    #[test]
+    fn a_tcp_answer_sent_one_byte_at_a_time_cannot_stall_the_probe() {
+        // Each byte arrives well inside the per-read timeout, so only a
+        // limit on the whole exchange stops this.
+        let target = truncating_server(|mut stream| {
+            let _ = stream.write_all(&[0x04, 0x00]);
+            for _ in 0..12 {
+                thread::sleep(Duration::from_secs(1));
+                if stream.write_all(&[0]).is_err() {
+                    return;
+                }
+            }
+        });
+        let started = Instant::now();
+        let report = probe(target);
+        assert_eq!(report.result, ProbeResult::NoAnswer);
+        assert!(
+            started.elapsed() < TIMEOUT + Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn odd_tcp_answers_are_no_answer() {
+        let cases: [fn(TcpStream); 4] = [
+            // Closes at once.
+            |stream| drop(stream),
+            // A length of zero.
+            |mut stream| {
+                let _ = stream.write_all(&[0, 0]);
+            },
+            // Half a length prefix.
+            |mut stream| {
+                let _ = stream.write_all(&[0]);
+            },
+            // A full message that is not DNS.
+            |mut stream| {
+                let _ = stream.write_all(&[0, 4, b'h', b'e', b'y', b'!']);
+            },
+        ];
+        for (index, tcp) in cases.into_iter().enumerate() {
+            let report = probe(truncating_server(tcp));
+            assert_eq!(report.result, ProbeResult::NoAnswer, "case {index}");
+        }
+    }
+
     #[test]
     fn parse_response_rejects_what_it_should() {
         let query = build_query(7).unwrap();
@@ -808,6 +903,113 @@ mod tests {
         lying[7] = 200;
         let parsed = parse_response_for(9, "marker.example.net", Rtype::TXT, &lying).unwrap();
         assert_eq!(parsed.texts, ["one"]);
+    }
+
+    #[test]
+    fn answers_to_a_different_question_are_rejected() {
+        let query = build_query(7).unwrap();
+        let good = response(&query, Rcode::NOERROR, &[], true);
+        assert!(parse_response(7, &good).is_ok());
+        // Offsets in the fixed layout: 12 header bytes, then the name
+        // (13 bytes), the type (2) and the class (2).
+        let qtype_at = 12 + 13;
+        let qclass_at = qtype_at + 2;
+
+        let mut other_type = good.clone();
+        other_type[qtype_at + 1] = 28; // AAAA
+        assert_eq!(parse_response(7, &other_type), Err(Rejected::WrongQuestion));
+
+        let mut chaos = good.clone();
+        chaos[qclass_at + 1] = 3; // CH
+        assert_eq!(parse_response(7, &chaos), Err(Rejected::WrongQuestion));
+
+        let mut other_name = good.clone();
+        other_name[13] = b'f'; // fxample.com
+        assert_eq!(parse_response(7, &other_name), Err(Rejected::WrongQuestion));
+
+        // A question count of zero, and of two with only one present.
+        for count in [0u8, 2] {
+            let mut odd = good.clone();
+            odd[5] = count;
+            assert!(parse_response(7, &odd).is_err(), "qdcount {count}");
+        }
+
+        // The right question asked of the TXT parser is the wrong question.
+        assert_eq!(
+            parse_response_for(7, PROBE_NAME, Rtype::TXT, &good),
+            Err(Rejected::WrongQuestion)
+        );
+        // A trailing dot names the same thing.
+        assert!(parse_response_for(7, "example.com.", Rtype::A, &good).is_ok());
+    }
+
+    #[test]
+    fn txt_records_among_other_records_are_found() {
+        let query = build_query_for(9, "marker.example.net", Rtype::TXT).unwrap();
+        let message = Message::from_octets(query.as_slice()).unwrap();
+        let name = Name::<Vec<u8>>::from_str("marker.example.net").unwrap();
+        let target = Name::<Vec<u8>>::from_str("real.example.net").unwrap();
+        let mut answer = MessageBuilder::new_vec()
+            .start_answer(&message, Rcode::NOERROR)
+            .unwrap();
+        // An alias first, then an address, then the text, then empty text.
+        answer
+            .push((name.clone(), 60, domain::rdata::Cname::new(target.clone())))
+            .unwrap();
+        answer
+            .push((
+                target.clone(),
+                60,
+                domain::rdata::A::new(Ipv4Addr::new(192, 0, 2, 1)),
+            ))
+            .unwrap();
+        let mut text = domain::rdata::rfc1035::TxtBuilder::<Vec<u8>>::new();
+        text.append_charstr(
+            domain::base::CharStr::from_octets(b"do53-udp".as_slice())
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        answer
+            .push((target.clone(), 60, text.finish().unwrap()))
+            .unwrap();
+        let mut empty = domain::rdata::rfc1035::TxtBuilder::<Vec<u8>>::new();
+        empty
+            .append_charstr(
+                domain::base::CharStr::from_octets(b"".as_slice())
+                    .as_ref()
+                    .unwrap(),
+            )
+            .unwrap();
+        answer.push((target, 60, empty.finish().unwrap())).unwrap();
+        let bytes = answer.finish();
+
+        let parsed = parse_response_for(9, "marker.example.net", Rtype::TXT, &bytes).unwrap();
+        assert_eq!(parsed.texts, ["do53-udp", ""]);
+        assert_eq!(
+            txt_outcome(&parsed),
+            TxtOutcome::Records(parsed.texts.clone())
+        );
+    }
+
+    #[test]
+    fn a_compression_loop_in_an_answer_ends_cleanly() {
+        let query = build_query_for(9, "marker.example.net", Rtype::TXT).unwrap();
+        let mut bytes = query.clone();
+        bytes[2] |= 0x80; // a response
+        bytes[7] = 1; // one answer
+        bytes[11] = 0; // no additional record
+        // Drop the OPT record (11 bytes) and append an answer whose owner
+        // name is a pointer to itself.
+        bytes.truncate(bytes.len() - 11);
+        let at = bytes.len();
+        let pointer = 0xc000u16 | u16::try_from(at).unwrap();
+        bytes.extend_from_slice(&pointer.to_be_bytes());
+        bytes.extend_from_slice(&[0, 16, 0, 1, 0, 0, 0, 60, 0, 4, 3, b'a', b'b', b'c']);
+        let parsed = parse_response_for(9, "marker.example.net", Rtype::TXT, &bytes).unwrap();
+        // The record is unreadable; nothing is taken from it.
+        assert!(parsed.texts.is_empty());
+        assert_eq!(txt_outcome(&parsed), TxtOutcome::Absent);
     }
 
     #[test]

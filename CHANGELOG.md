@@ -6,6 +6,15 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- A DNS answer over TCP now has one time limit for the whole exchange. A
+  resolver that sent its answer one byte at a time could hold `check` for
+  hours before.
+- Egress blocks in the dataset must be public address space, and
+  IPv4-mapped blocks are refused.
+- `check` no longer sends anything to `0.0.0.0` or `::`.
+
 ### Added
 
 - A workflow that publishes both crates to crates.io when a GitHub release

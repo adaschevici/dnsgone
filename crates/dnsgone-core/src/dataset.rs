@@ -151,6 +151,49 @@ impl Prefix {
     }
 }
 
+impl Prefix {
+    /// Whether the two blocks share any address.
+    fn overlaps(&self, other: &(IpAddr, u8)) -> bool {
+        let shorter = self.length.min(other.1);
+        Prefix {
+            network: self.network,
+            length: shorter,
+        }
+        .contains(other.0)
+            || Prefix {
+                network: other.0,
+                length: shorter,
+            }
+            .contains(self.network)
+    }
+}
+
+/// Address space that is never where a public resolver asks from: this
+/// network, private, carrier-grade NAT, loopback, link-local, multicast and
+/// above, and their IPv6 counterparts.
+const LOCAL_BLOCKS: [(IpAddr, u8); 11] = [
+    (IpAddr::V4(std::net::Ipv4Addr::new(0, 0, 0, 0)), 8),
+    (IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0)), 8),
+    (IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 0)), 10),
+    (IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 0)), 8),
+    (IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 0, 0)), 16),
+    (IpAddr::V4(std::net::Ipv4Addr::new(172, 16, 0, 0)), 12),
+    (IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 0, 0)), 16),
+    (IpAddr::V4(std::net::Ipv4Addr::new(224, 0, 0, 0)), 3),
+    (
+        IpAddr::V6(std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)),
+        8,
+    ),
+    (
+        IpAddr::V6(std::net::Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)),
+        7,
+    ),
+    (
+        IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)),
+        9,
+    ),
+];
+
 impl FromStr for Prefix {
     type Err = String;
 
@@ -161,6 +204,11 @@ impl FromStr for Prefix {
         }
         let (network, length) = text.split_once('/').ok_or_else(bad)?;
         let network: IpAddr = network.parse().map_err(|_| bad())?;
+        // `::ffff:192.0.2.0/120` would never match anything, because
+        // addresses are compared in their plain IPv4 form.
+        if canonical_ip(network) != network {
+            return Err(bad());
+        }
         if length.is_empty() || length.len() > 3 || !length.bytes().all(|b| b.is_ascii_digit()) {
             return Err(bad());
         }
@@ -559,6 +607,14 @@ fn validate_operator(op: &Operator) -> Result<(), DatasetError> {
                 op.id
             )));
         }
+        for prefix in &egress.prefixes {
+            if LOCAL_BLOCKS.iter().any(|local| prefix.overlaps(local)) {
+                return Err(invalid(format!(
+                    "egress block {prefix} of operator {} is not public address space",
+                    op.id
+                )));
+            }
+        }
         validate_sources(&op.id, std::slice::from_ref(&egress.source))?;
     }
     match (op.status, op.discontinued_on) {
@@ -713,6 +769,126 @@ sources = [
         ] {
             assert!(bad.parse::<Prefix>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn prefix_edge_cases() {
+        // The widest block accepted, and the narrowest.
+        let wide: Prefix = "104.0.0.0/8".parse().unwrap();
+        assert!(wide.contains("104.255.255.255".parse().unwrap()));
+        assert!(!wide.contains("105.0.0.0".parse().unwrap()));
+        let host6: Prefix = "2001:db8::1/128".parse().unwrap();
+        assert!(host6.contains("2001:db8::1".parse().unwrap()));
+        assert!(!host6.contains("2001:db8::2".parse().unwrap()));
+        let wide6: Prefix = "2000::/8".parse().unwrap();
+        assert!(wide6.contains("20ff:ffff::1".parse().unwrap()));
+        assert!(!wide6.contains("2100::1".parse().unwrap()));
+        // An IPv4-mapped network could never match and is refused.
+        assert!("::ffff:192.0.2.0/120".parse::<Prefix>().is_err());
+        // Spaces, signs, zones and very long input.
+        for bad in [
+            " 192.0.2.0/24",
+            "192.0.2.0/24 ",
+            "192.0.2.0 /24",
+            "192.0.2.0/ 24",
+            "192.0.2.0/24/24",
+            "fe80::%eth0/64",
+            "192.0.2.0/0024",
+            "192.0.2.0/٢٤",
+        ] {
+            assert!(bad.parse::<Prefix>().is_err(), "{bad:?}");
+        }
+        assert!(
+            format!("192.0.2.0/{}", "9".repeat(80))
+                .parse::<Prefix>()
+                .is_err()
+        );
+        // Display and parse agree.
+        for text in [
+            "104.0.0.0/8",
+            "198.41.128.0/17",
+            "2a06:98c0::/29",
+            "2001:db8::1/128",
+        ] {
+            assert_eq!(text.parse::<Prefix>().unwrap().to_string(), text);
+        }
+    }
+
+    #[test]
+    fn egress_blocks_must_be_public_address_space() {
+        let source = "source = { url = \"https://example.net/doc\", kind = \"operator\", retrieved = \"2026-12-17\" }";
+        let with = |block: &str| {
+            MINIMAL.replacen(
+                "[[withdrawal]]",
+                &format!("[operator.egress]\nprefixes = [\"{block}\"]\n{source}\n[[withdrawal]]"),
+                1,
+            )
+        };
+        for local in [
+            "10.0.0.0/8",
+            "10.1.2.0/24",
+            "192.168.0.0/16",
+            "172.16.0.0/12",
+            "172.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "224.0.0.0/8",
+            "240.0.0.0/8",
+            "fc00::/8",
+            "fd12:3456::/32",
+            "fe80::/10",
+        ] {
+            assert!(
+                message(Dataset::from_toml(&with(local))).contains("not public address space"),
+                "{local}"
+            );
+        }
+        for public in [
+            "198.51.100.0/24",
+            "172.64.0.0/13",
+            "100.128.0.0/9",
+            "2400:cb00::/32",
+        ] {
+            assert!(Dataset::from_toml(&with(public)).is_ok(), "{public}");
+        }
+        // No block in the built-in dataset reaches into local space, so a
+        // router's own address can never be mistaken for an operator.
+        let data = Dataset::embedded().unwrap();
+        for local in [
+            "192.168.1.1",
+            "10.2.0.1",
+            "127.0.0.53",
+            "100.100.100.100",
+            "fe80::1",
+            "fd00::1",
+        ] {
+            assert!(
+                data.operator_for_egress(local.parse().unwrap()).is_none(),
+                "{local}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_discontinued_operator_is_not_looked_for_behind_a_router() {
+        let source = "source = { url = \"https://example.net/doc\", kind = \"operator\", retrieved = \"2026-12-17\" }";
+        let text = MINIMAL
+            .replacen("status = \"active\"", "status = \"discontinued\"\ndiscontinued_on = \"2026-11-02\"\nsources = [{ url = \"https://example.net/bye\", kind = \"operator\", retrieved = \"2026-12-17\" }]", 1)
+            .replacen(
+                "[[withdrawal]]",
+                &format!(
+                    "[operator.marker]\nname = \"test.example.net\"\n{source}\n\
+                     [operator.egress]\nprefixes = [\"198.51.100.0/24\"]\n{source}\n[[withdrawal]]"
+                ),
+                1,
+            );
+        let data = Dataset::from_toml(&text).unwrap();
+        assert_eq!(data.markers().count(), 0);
+        assert!(
+            data.operator_for_egress("198.51.100.9".parse().unwrap())
+                .is_none()
+        );
     }
 
     #[test]

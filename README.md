@@ -129,6 +129,8 @@ Your country:
   environment is used, and nothing but a `dnsgone/VERSION` user agent is
   sent. A VPN changes the answer. Cloudflare sees your public address, as
   any website you visit does.
+  The second address is a host name, so using it also makes your system
+  look up `www.cloudflare.com`.
 - Without either, the dataset is not applied and only a probe counts.
 
 Limits:
@@ -138,6 +140,12 @@ Limits:
   up the upstream on your router and pass it with `--resolver`.
 - A router with two upstream resolvers may show only the one it used during
   the check.
+- Ordinary DNS is not authenticated. Someone who can forge answers on the
+  path between your router and the internet can also forge the answers
+  `check` relies on, in either direction. Such a person already controls
+  every name your machine looks up.
+- Every exchange has a time limit, about 12 seconds per question at most. A run
+  against resolvers that all stay silent can still take a few minutes.
 - Cloudflare is recognised by address blocks that cover all of Cloudflare,
   so "forwards to Cloudflare 1.1.1.1" also matches Cloudflare's paid DNS
   products.

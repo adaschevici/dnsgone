@@ -172,6 +172,28 @@ mod tests {
         assert!(ENDPOINTS.iter().all(|e| e.ends_with("/cdn-cgi/trace")));
     }
 
+    #[test]
+    fn line_endings_and_repeats() {
+        // A lone carriage return is not a line ending; the value is refused
+        // instead of being trimmed into something that looks valid.
+        assert_eq!(parse_trace("ip=x\rloc=BE\r"), None);
+        assert_eq!(parse_trace("loc=BE\r"), None);
+        assert_eq!(parse_trace("loc=BE\r\n"), Some("BE".to_owned()));
+        assert_eq!(parse_trace("\n\nloc=BE"), Some("BE".to_owned()));
+        // A value that merely contains "loc=" is not the loc line.
+        assert_eq!(parse_trace("uag=loc=BE\nloc=FR\n"), Some("FR".to_owned()));
+        // A NUL or a tab around the value is not accepted.
+        assert_eq!(parse_trace("loc=BE\0\n"), None);
+        assert_eq!(parse_trace("loc=\tBE\n"), None);
+    }
+
+    #[cfg(not(feature = "detect-country"))]
+    #[test]
+    fn a_build_without_the_feature_says_so_and_sends_nothing() {
+        let err = detect().unwrap_err();
+        assert!(err.contains("without country detection"), "{err}");
+    }
+
     use proptest::prelude::*;
 
     proptest! {

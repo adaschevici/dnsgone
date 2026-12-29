@@ -319,6 +319,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn whoami_answers_are_read_strictly() {
+        let address = |texts: &[&str]| {
+            whoami_address(&texts.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(address(&["ns 198.51.100.7"]), "198.51.100.7".parse().ok());
+        assert_eq!(address(&["ns 2001:db8::7"]), "2001:db8::7".parse().ok());
+        // The first usable record wins; other records are ignored.
+        assert_eq!(
+            address(&["ecs 203.0.113.0/24/0", "ns 198.51.100.7", "ns 198.51.100.8"]),
+            "198.51.100.7".parse().ok()
+        );
+        for unusable in [
+            "",
+            "ns",
+            "ns ",
+            "NS 198.51.100.7",
+            "ns198.51.100.7",
+            "ns 198.51.100.7 extra",
+            "ns 198.51.100.7:53",
+            "ns 198.51.100",
+            "ns 0.0.0.0",
+            "ns 10.2.0.1",
+            "ns 100.64.0.1",
+            "ns ::ffff:192.168.1.1",
+            "ns fe80::1",
+            "ns \u{1b}[2J",
+        ] {
+            assert_eq!(address(&[unusable]), None, "{unusable:?}");
+        }
+    }
+
+    #[test]
+    fn the_number_of_marker_questions_is_capped() {
+        use std::fmt::Write as _;
+        let mut text = String::from("schema = 1\nupdated = \"2026-12-17\"\n");
+        for index in 0..20 {
+            write!(
+                text,
+                "\n[[operator]]\nid = \"op{index}\"\nname = \"Op {index}\"\nstatus = \"active\"\n\
+                 addresses = [\"192.0.2.{index}\"]\n\
+                 [operator.marker]\nname = \"m{index}.example.net\"\n\
+                 source = {{ url = \"https://example.net/{index}\", kind = \"operator\", retrieved = \"2026-12-17\" }}\n"
+            )
+            .unwrap();
+        }
+        let data = Dataset::from_toml(&text).unwrap();
+        assert_eq!(data.markers().count(), 20);
+        let mut asked = 0;
+        let report = identify(&data, router(), &mut |_| {
+            asked += 1;
+            records(&["yes"])
+        });
+        assert_eq!(asked, 1 + MAX_MARKERS);
+        assert_eq!(names(&data).len(), 1 + MAX_MARKERS);
+        assert_eq!(report.operators.len(), MAX_MARKERS);
+    }
+
     use proptest::prelude::*;
 
     proptest! {

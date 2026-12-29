@@ -807,6 +807,64 @@ mod tests {
         assert_eq!(report.assessment.verdict, Verdict::Inconclusive);
     }
 
+    #[test]
+    fn addresses_that_are_not_a_destination_get_no_query() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&["9.9.9.9"], serving).with_txt(via_the_isp);
+        let args = args(
+            Some("BE"),
+            false,
+            &[
+                "0.0.0.0",
+                "::",
+                "255.255.255.255",
+                "224.0.0.251",
+                "ff02::fb",
+            ],
+        );
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert!(env.probed.borrow().is_empty());
+        assert!(env.asked.borrow().is_empty());
+        assert!(env.announced.borrow().is_empty());
+        // The unspecified addresses keep it from being an all-clear.
+        assert_eq!(report.assessment.verdict, Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn a_router_and_a_withdrawn_resolver_are_both_asked_and_the_worse_wins() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&[ROUTER, "1.1.1.1", ROUTER], serving).with_txt(via_the_isp);
+        let args = args(Some("BE"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert!(matches!(
+            report.assessment.verdict,
+            Verdict::AffectedFrom { .. }
+        ));
+        assert_eq!(env.probed.borrow().len(), 2);
+        assert_eq!(report.probes.len(), 2);
+        assert_eq!(report.forwarders.len(), 1);
+        assert_eq!(report.assessment.resolvers.len(), 2);
+    }
+
+    #[test]
+    fn json_never_carries_raw_control_characters() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&["9.9.9.9"], |_| {
+            (
+                ProbeResult::NoAnswer,
+                Detail::NetworkError {
+                    message: "boom \u{1b}[2J\u{7}\n\u{0}".to_owned(),
+                },
+            )
+        })
+        .with_country(Err("no \u{1b}]0;title\u{7} route"));
+        let args = detecting();
+        let report = run(&data, today(), &args, &env).unwrap();
+        let json = serde_json::to_string_pretty(&report).unwrap();
+        assert!(!json.chars().any(|c| c.is_control() && c != '\n'), "{json}");
+        assert!(json.contains("\\u001b"));
+    }
+
     fn detecting() -> CheckArgs {
         CheckArgs {
             detect_country: true,

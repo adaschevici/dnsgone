@@ -285,7 +285,9 @@ pub fn forwarder_targets(dataset: &Dataset, configured: &[IpAddr], limit: usize)
         if targets.len() >= limit {
             break;
         }
+        // 0.0.0.0 and :: are not a place to send anything.
         if is_local_address(addr)
+            && !addr.is_unspecified()
             && dataset.operator_for_address(addr).is_none()
             && !targets.contains(&addr)
         {
@@ -662,6 +664,129 @@ sources = [
             assert_eq!(verdict, Verdict::AffectedNow);
             assert_eq!(finding, Finding::ForwarderFailing);
         }
+    }
+
+    #[test]
+    fn addresses_that_are_not_a_destination_are_never_targets() {
+        let data = data();
+        let odd: Vec<IpAddr> = [
+            "0.0.0.0",
+            "::",
+            "255.255.255.255",
+            "224.0.0.251",
+            "ff02::fb",
+        ]
+        .iter()
+        .map(|s| ip(s))
+        .collect();
+        assert!(forwarder_targets(&data, &odd, 8).is_empty());
+        assert!(probe_targets(&data, &odd, 8).is_empty());
+        // They still show up in the assessment, and never as an all-clear
+        // when they are local.
+        let (verdict, findings) = run("2026-12-26", Some("BE"), &["0.0.0.0"], &[]);
+        assert_eq!(verdict, Verdict::Inconclusive);
+        assert_eq!(findings, [Finding::Forwarder]);
+    }
+
+    #[test]
+    fn local_address_classes() {
+        for local in [
+            "127.0.0.1",
+            "127.0.0.53",
+            "10.2.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "::1",
+            "fe80::1",
+            "febf::1",
+            "fc00::1",
+            "fdff::1",
+            "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_local_address(ip(local)), "{local}");
+        }
+        for public in [
+            "1.1.1.1",
+            "100.63.255.255",
+            "100.128.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "169.253.0.1",
+            "192.167.1.1",
+            "2606:4700:4700::1111",
+            "fec0::1",
+            "::ffff:1.1.1.1",
+        ] {
+            assert!(!is_local_address(ip(public)), "{public}");
+        }
+    }
+
+    #[test]
+    fn a_discontinued_operator_behind_a_router_is_affected_now() {
+        let (verdict, finding, to) =
+            behind_router(Some("NL"), ProbeResult::Serving, ops(&["gone"]));
+        assert_eq!(verdict, Verdict::AffectedNow);
+        assert!(matches!(finding, Finding::Discontinued { .. }));
+        assert_eq!(to.as_deref(), Some("gone"));
+    }
+
+    #[test]
+    fn a_router_next_to_a_direct_resolver_does_not_hide_it() {
+        let data = data();
+        let forwarders = [ForwarderObservation {
+            address: ip(ROUTER),
+            health: ProbeResult::Serving,
+            upstream: Upstream::NotListed,
+        }];
+        let configured = [ip(ROUTER), ip(LEAVER), ip("::ffff:192.168.1.1")];
+        let assessment = assess(
+            &data,
+            Evidence {
+                today: d("2026-12-26"),
+                country: Some("FR"),
+                configured: &configured,
+                probes: &[],
+                forwarders: &forwarders,
+            },
+        );
+        // The mapped spelling of the router is the same resolver.
+        assert_eq!(assessment.resolvers.len(), 2);
+        assert_eq!(assessment.verdict, Verdict::AffectedNow);
+        assert_eq!(
+            assessment.resolvers[0].finding,
+            Finding::ForwarderUpstreamNotListed
+        );
+    }
+
+    #[test]
+    fn an_observation_for_an_address_that_is_not_configured_is_ignored() {
+        let data = data();
+        let forwarders = [ForwarderObservation {
+            address: ip("10.9.9.9"),
+            health: ProbeResult::NotServing,
+            upstream: Upstream::Unknown,
+        }];
+        let probes = [ProbeObservation {
+            address: ip(LEAVER),
+            result: ProbeResult::NotServing,
+        }];
+        let assessment = assess(
+            &data,
+            Evidence {
+                today: d("2026-12-26"),
+                country: Some("BE"),
+                configured: &[ip("8.8.8.8")],
+                probes: &probes,
+                forwarders: &forwarders,
+            },
+        );
+        assert_eq!(assessment.verdict, Verdict::NotAffected);
+        assert_eq!(assessment.resolvers.len(), 1);
     }
 
     #[test]
