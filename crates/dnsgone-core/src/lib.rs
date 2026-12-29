@@ -13,10 +13,13 @@ pub mod verdict;
 
 pub use classify::Confidence;
 pub use dataset::{
-    Dataset, DatasetError, Operator, OperatorStatus, Phase, Source, SourceKind, Withdrawal,
-    WithdrawalStatus,
+    Dataset, DatasetError, Egress, Marker, Operator, OperatorStatus, Phase, Prefix, Source,
+    SourceKind, Withdrawal, WithdrawalStatus,
 };
 pub use date::{Date, DateError};
 pub use extract::{MatchKind, Matcher};
 pub use scan::{FileScan, Finding, scan_text};
-pub use verdict::{Assessment, Evidence, ProbeObservation, ProbeResult, Verdict, assess};
+pub use verdict::{
+    Assessment, Evidence, ForwarderObservation, ProbeObservation, ProbeResult, Upstream, Verdict,
+    assess,
+};

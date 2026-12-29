@@ -11,6 +11,13 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["detect-country"]
+# `check --detect-country`: one HTTPS request to learn the country. Leaving
+# it out removes the HTTPS client and the TLS library from the build:
+#   cargo install --locked --no-default-features --path crates/dnsgone
+detect-country = ["dep:ureq", "dep:rustls"]
+
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -18,8 +25,14 @@ dnsgone-core = { path = "../dnsgone-core", version = "0.1.0" }
 domain = { version = "0.13.1", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 ignore = "0.4.35"
+# TLS for the request below: rustls with the ring provider, chosen here so
+# that no C library has to be built with cmake.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+# A small blocking HTTPS client. Certificates are checked against the Mozilla
+# root set compiled in (webpki-roots); no proxy, cookie or compression code.
+ureq = { version = "3.6.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

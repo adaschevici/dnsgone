@@ -8,9 +8,9 @@
 //!
 //! The response is untrusted. It is used only if it is a response, carries
 //! the ID and the question that were sent, and parses; anything else is
-//! ignored as if it had not arrived. No name compression pointer is ever
-//! followed, because only the header, the question and the OPT record are
-//! read.
+//! ignored as if it had not arrived. For the probe, only the header, the
+//! question and the OPT record are read. For a TXT lookup the answer records
+//! are read as well, a bounded number of them and a bounded amount of text.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
@@ -21,6 +21,7 @@ use dnsgone_core::ProbeResult;
 use domain::base::iana::{Class, Rcode, Rtype};
 use domain::base::opt::exterr::ExtendedError;
 use domain::base::{Message, MessageBuilder, Name};
+use domain::rdata::Txt;
 use serde::Serialize;
 
 /// The name every probe asks for. It is reserved for documentation
@@ -51,6 +52,10 @@ const POLICY_ERRORS: [u16; 4] = [15, 16, 17, 18];
 
 /// Extended errors reported per answer.
 const MAX_EXTENDED_ERRORS: usize = 8;
+
+/// TXT records read from one answer, and the most text kept from each.
+const MAX_TXT_RECORDS: usize = 8;
+const MAX_TXT_BYTES: usize = 255;
 
 /// What a resolver said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,21 +116,41 @@ pub struct Parsed {
     answers: u16,
     extended_errors: Vec<u16>,
     truncated: bool,
+    /// Text of the TXT answer records, for a TXT question only.
+    texts: Vec<String>,
+}
+
+/// What a TXT lookup through a resolver showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "records", rename_all = "snake_case")]
+pub enum TxtOutcome {
+    /// The name has TXT records; their text, strings joined by a space.
+    Records(Vec<String>),
+    /// A clear "no": the name does not exist or has no TXT record.
+    Absent,
+    /// A failure, a refusal, a timeout or a network error.
+    Unusable,
 }
 
 /// Builds the probe query: `example.com. IN A`, recursion desired, with an
 /// EDNS record so the resolver can attach an Extended DNS Error. No EDNS
 /// Client Subnet option is sent.
+#[cfg(test)]
 pub fn build_query(id: u16) -> io::Result<Vec<u8>> {
+    build_query_for(id, PROBE_NAME, Rtype::A)
+}
+
+/// Builds a query for `name` and `qtype` with the same properties.
+fn build_query_for(id: u16, name: &str, qtype: Rtype) -> io::Result<Vec<u8>> {
     fn invalid<E>(_: E) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidInput, "cannot build the DNS query")
     }
-    let name = Name::<Vec<u8>>::from_str(PROBE_NAME).map_err(invalid)?;
+    let name = Name::<Vec<u8>>::from_str(name).map_err(invalid)?;
     let mut builder = MessageBuilder::new_vec();
     builder.header_mut().set_id(id);
     builder.header_mut().set_rd(true);
     let mut question = builder.question();
-    question.push((name, Rtype::A)).map_err(invalid)?;
+    question.push((name, qtype)).map_err(invalid)?;
     let mut additional = question.additional();
     additional
         .opt(|opt| {
@@ -137,7 +162,13 @@ pub fn build_query(id: u16) -> io::Result<Vec<u8>> {
 }
 
 /// Validates `bytes` as the response to the query with this `id`.
+#[cfg(test)]
 pub fn parse_response(id: u16, bytes: &[u8]) -> Result<Parsed, Rejected> {
+    parse_response_for(id, PROBE_NAME, Rtype::A, bytes)
+}
+
+/// Validates `bytes` as the response to a query for `name` and `qtype`.
+fn parse_response_for(id: u16, name: &str, qtype: Rtype, bytes: &[u8]) -> Result<Parsed, Rejected> {
     let message = Message::from_octets(bytes).map_err(|_| Rejected::Malformed)?;
     let header = message.header();
     if !header.qr() {
@@ -149,10 +180,8 @@ pub fn parse_response(id: u16, bytes: &[u8]) -> Result<Parsed, Rejected> {
     let question = message
         .sole_question()
         .map_err(|_| Rejected::WrongQuestion)?;
-    let expected = Name::<Vec<u8>>::from_str(PROBE_NAME).map_err(|_| Rejected::Malformed)?;
-    if question.qtype() != Rtype::A
-        || question.qclass() != Class::IN
-        || question.qname() != &expected
+    let expected = Name::<Vec<u8>>::from_str(name).map_err(|_| Rejected::Malformed)?;
+    if question.qtype() != qtype || question.qclass() != Class::IN || question.qname() != &expected
     {
         return Err(Rejected::WrongQuestion);
     }
@@ -169,12 +198,44 @@ pub fn parse_response(id: u16, bytes: &[u8]) -> Result<Parsed, Rejected> {
             extended_errors.push(u16::from(error.code()));
         }
     }
+    let texts = if qtype == Rtype::TXT {
+        txt_records(&message)
+    } else {
+        Vec::new()
+    };
     Ok(Parsed {
         rcode,
         answers: message.header_counts().ancount(),
         extended_errors,
         truncated: header.tc(),
+        texts,
     })
+}
+
+/// The text of the TXT records in the answer section. Reading stops at the
+/// first record that does not parse, and at fixed limits, so a hostile
+/// answer costs a bounded amount of work and memory.
+fn txt_records(message: &Message<&[u8]>) -> Vec<String> {
+    let mut texts = Vec::new();
+    let Ok(answer) = message.answer() else {
+        return texts;
+    };
+    for record in answer.limit_to_in::<Txt<_>>() {
+        if texts.len() >= MAX_TXT_RECORDS {
+            break;
+        }
+        let Ok(record) = record else { break };
+        let mut text: Vec<u8> = Vec::new();
+        for part in record.data().iter() {
+            if !text.is_empty() && text.len() < MAX_TXT_BYTES {
+                text.push(b' ');
+            }
+            let room = MAX_TXT_BYTES.saturating_sub(text.len());
+            text.extend(part.iter().take(room));
+        }
+        texts.push(String::from_utf8_lossy(&text).into_owned());
+    }
+    texts
 }
 
 /// Decides what an answer means for "does this resolver serve me".
@@ -200,7 +261,7 @@ pub fn classify(parsed: &Parsed) -> ProbeResult {
 
 /// Sends the probe query to `target` and reports what came back.
 pub fn probe(target: SocketAddr) -> ProbeReport {
-    let (result, detail) = match exchange(target) {
+    let (result, detail) = match exchange(target, PROBE_NAME, Rtype::A) {
         Ok(Some((parsed, transport))) => (
             classify(&parsed),
             Detail::Answer(Answer {
@@ -225,6 +286,25 @@ pub fn probe(target: SocketAddr) -> ProbeReport {
     }
 }
 
+/// Asks `target` for the TXT records of `name`, with the same limits and
+/// validation as the probe.
+pub fn lookup_txt(target: SocketAddr, name: &str) -> TxtOutcome {
+    match exchange(target, name, Rtype::TXT) {
+        Ok(Some((parsed, _))) => txt_outcome(&parsed),
+        Ok(None) | Err(_) => TxtOutcome::Unusable,
+    }
+}
+
+fn txt_outcome(parsed: &Parsed) -> TxtOutcome {
+    if parsed.rcode == Rcode::NOERROR && !parsed.texts.is_empty() {
+        TxtOutcome::Records(parsed.texts.clone())
+    } else if parsed.rcode == Rcode::NXDOMAIN || parsed.rcode == Rcode::NOERROR {
+        TxtOutcome::Absent
+    } else {
+        TxtOutcome::Unusable
+    }
+}
+
 fn random_id() -> io::Result<u16> {
     let mut bytes = [0u8; 2];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
@@ -239,7 +319,11 @@ fn is_timeout(err: &io::Error) -> bool {
 }
 
 /// `Ok(None)` means nothing valid arrived in time.
-fn exchange(target: SocketAddr) -> io::Result<Option<(Parsed, &'static str)>> {
+fn exchange(
+    target: SocketAddr,
+    name: &str,
+    qtype: Rtype,
+) -> io::Result<Option<(Parsed, &'static str)>> {
     let local: SocketAddr = match target {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -250,10 +334,10 @@ fn exchange(target: SocketAddr) -> io::Result<Option<(Parsed, &'static str)>> {
         // Connected, so the kernel drops datagrams from any other address.
         socket.connect(target)?;
         let id = random_id()?;
-        socket.send(&build_query(id)?)?;
-        match receive_udp(&socket, id)? {
+        socket.send(&build_query_for(id, name, qtype)?)?;
+        match receive_udp(&socket, id, name, qtype)? {
             Some(parsed) if parsed.truncated => {
-                return exchange_tcp(target).map(|parsed| parsed.map(|p| (p, "tcp")));
+                return exchange_tcp(target, name, qtype).map(|parsed| parsed.map(|p| (p, "tcp")));
             }
             Some(parsed) => return Ok(Some((parsed, "udp"))),
             None => {}
@@ -262,7 +346,12 @@ fn exchange(target: SocketAddr) -> io::Result<Option<(Parsed, &'static str)>> {
     Ok(None)
 }
 
-fn receive_udp(socket: &UdpSocket, id: u16) -> io::Result<Option<Parsed>> {
+fn receive_udp(
+    socket: &UdpSocket,
+    id: u16,
+    name: &str,
+    qtype: Rtype,
+) -> io::Result<Option<Parsed>> {
     let deadline = Instant::now() + TIMEOUT;
     let mut buffer = [0u8; UDP_BUFFER];
     for _ in 0..MAX_DATAGRAMS {
@@ -278,7 +367,7 @@ fn receive_udp(socket: &UdpSocket, id: u16) -> io::Result<Option<Parsed>> {
         };
         // Anything that is not the answer to this query is ignored.
         if let Some(bytes) = buffer.get(..length)
-            && let Ok(parsed) = parse_response(id, bytes)
+            && let Ok(parsed) = parse_response_for(id, name, qtype, bytes)
         {
             return Ok(Some(parsed));
         }
@@ -286,9 +375,9 @@ fn receive_udp(socket: &UdpSocket, id: u16) -> io::Result<Option<Parsed>> {
     Ok(None)
 }
 
-fn exchange_tcp(target: SocketAddr) -> io::Result<Option<Parsed>> {
+fn exchange_tcp(target: SocketAddr, name: &str, qtype: Rtype) -> io::Result<Option<Parsed>> {
     let id = random_id()?;
-    let query = build_query(id)?;
+    let query = build_query_for(id, name, qtype)?;
     let Ok(length) = u16::try_from(query.len()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -316,7 +405,7 @@ fn exchange_tcp(target: SocketAddr) -> io::Result<Option<Parsed>> {
         Ok(body)
     };
     match read(&mut stream) {
-        Ok(body) => Ok(parse_response(id, &body).ok()),
+        Ok(body) => Ok(parse_response_for(id, name, qtype, &body).ok()),
         Err(err) if is_timeout(&err) || err.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
         Err(err) => Err(err),
     }
@@ -625,6 +714,100 @@ mod tests {
         let mut upper = good.clone();
         upper[13] = b'E';
         assert!(parse_response(7, &upper).is_ok());
+    }
+
+    /// A response to a TXT query carrying the given records, each a list of
+    /// character strings.
+    fn txt_response(query: &[u8], rcode: Rcode, records: &[&[&[u8]]]) -> Vec<u8> {
+        let query = Message::from_octets(query).unwrap();
+        let name =
+            Name::<Vec<u8>>::from_str(&query.sole_question().unwrap().qname().to_string()).unwrap();
+        let mut answer = MessageBuilder::new_vec()
+            .start_answer(&query, rcode)
+            .unwrap();
+        for strings in records {
+            let mut builder = domain::rdata::rfc1035::TxtBuilder::<Vec<u8>>::new();
+            for string in *strings {
+                builder
+                    .append_charstr(
+                        domain::base::CharStr::from_octets(*string)
+                            .as_ref()
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+            answer
+                .push((name.clone(), 60, builder.finish().unwrap()))
+                .unwrap();
+        }
+        answer.finish()
+    }
+
+    #[test]
+    fn a_txt_lookup_returns_the_text_of_each_record() {
+        let target = udp_server(1, |q| {
+            vec![txt_response(
+                q,
+                Rcode::NOERROR,
+                &[&[b"ns", b"192.0.2.77"], &[b"do53-udp"]],
+            )]
+        });
+        assert_eq!(
+            lookup_txt(target, "whoami.example.net"),
+            TxtOutcome::Records(vec!["ns 192.0.2.77".to_owned(), "do53-udp".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_txt_lookup_tells_a_clear_no_from_a_failure() {
+        for (rcode, expected) in [
+            (Rcode::NXDOMAIN, TxtOutcome::Absent),
+            (Rcode::NOERROR, TxtOutcome::Absent),
+            (Rcode::SERVFAIL, TxtOutcome::Unusable),
+            (Rcode::REFUSED, TxtOutcome::Unusable),
+            (Rcode::NOTIMP, TxtOutcome::Unusable),
+        ] {
+            let target = udp_server(1, move |q| vec![txt_response(q, rcode, &[])]);
+            assert_eq!(
+                lookup_txt(target, "marker.example.net"),
+                expected,
+                "{rcode}"
+            );
+        }
+        // Records that come with an error code are not an answer.
+        let target = udp_server(1, |q| {
+            vec![txt_response(q, Rcode::SERVFAIL, &[&[b"do53-udp"]])]
+        });
+        assert_eq!(
+            lookup_txt(target, "marker.example.net"),
+            TxtOutcome::Unusable
+        );
+    }
+
+    #[test]
+    fn txt_answers_are_bounded_and_never_panic() {
+        let query = build_query_for(9, "marker.example.net", Rtype::TXT).unwrap();
+        let long = [b'a'; 255];
+        let strings: [&[u8]; 3] = [&long, &long, &long];
+        let many: Vec<&[&[u8]]> = vec![&strings; 12];
+        let bytes = txt_response(&query, Rcode::NOERROR, &many);
+        let parsed = parse_response_for(9, "marker.example.net", Rtype::TXT, &bytes).unwrap();
+        assert_eq!(parsed.texts.len(), MAX_TXT_RECORDS);
+        assert!(parsed.texts.iter().all(|t| t.len() <= MAX_TXT_BYTES));
+        // Not valid UTF-8, and terminal escapes: kept as text, never trusted.
+        let odd = txt_response(&query, Rcode::NOERROR, &[&[b"\xff\xfe\x1b[31m"]]);
+        let parsed = parse_response_for(9, "marker.example.net", Rtype::TXT, &odd).unwrap();
+        assert_eq!(parsed.texts.len(), 1);
+        // The same bytes are not an answer to the A probe.
+        assert_eq!(parse_response(9, &bytes), Err(Rejected::WrongQuestion));
+        for cut in 0..bytes.len() {
+            let _ = parse_response_for(9, "marker.example.net", Rtype::TXT, &bytes[..cut]);
+        }
+        // An answer count that promises more records than there are.
+        let mut lying = txt_response(&query, Rcode::NOERROR, &[&[b"one"]]);
+        lying[7] = 200;
+        let parsed = parse_response_for(9, "marker.example.net", Rtype::TXT, &lying).unwrap();
+        assert_eq!(parsed.texts, ["one"]);
     }
 
     #[test]

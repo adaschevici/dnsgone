@@ -2,24 +2,27 @@
 //! been withdrawn?
 //!
 //! It reads the resolver list, optionally sends one DNS query to each
-//! configured resolver that is known to have left a country, and hands
-//! everything to the pure verdict logic in `dnsgone-core`.
+//! configured resolver that is known to have left a country, asks a local
+//! resolver what it forwards to, and hands everything to the pure verdict
+//! logic in `dnsgone-core`.
 
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::Result;
 use dnsgone_core::verdict::{
-    Assessment, Evidence, Finding, ProbeObservation, ResolverAssessment, Verdict, assess,
-    probe_targets,
+    Assessment, Evidence, Finding, ForwarderObservation, ProbeObservation, ResolverAssessment,
+    Upstream, Verdict, assess, forwarder_targets, probe_targets,
 };
 use dnsgone_core::{Dataset, Date, ProbeResult};
 use serde::Serialize;
 
 use crate::cli::CheckArgs;
-use crate::probe::{self, DNS_PORT, Detail, PROBE_NAME, ProbeReport};
+use crate::geo::{self, Detected};
+use crate::probe::{self, DNS_PORT, Detail, PROBE_NAME, ProbeReport, TxtOutcome};
 use crate::render::escape;
 use crate::sysdns::{MAX_RESOLVERS, SystemResolvers};
+use crate::upstream::{self, MAX_FORWARDERS, UpstreamReport};
 
 const FORMAT_VERSION: u32 = 1;
 
@@ -32,6 +35,10 @@ pub trait Environment {
     fn system_resolvers(&self) -> Result<SystemResolvers>;
     /// Sends the probe query to one resolver.
     fn probe(&self, address: IpAddr) -> ProbeReport;
+    /// Asks one resolver for the TXT records of a name.
+    fn lookup_txt(&self, address: IpAddr, name: &str) -> TxtOutcome;
+    /// Asks which country this machine's public address is in.
+    fn detect_country(&self) -> Result<Detected, String>;
     /// Tells the user what is about to be sent, before it is sent.
     fn announce(&self, message: &str);
 }
@@ -46,6 +53,14 @@ impl Environment for Host {
 
     fn probe(&self, address: IpAddr) -> ProbeReport {
         probe::probe(SocketAddr::new(address, DNS_PORT))
+    }
+
+    fn lookup_txt(&self, address: IpAddr, name: &str) -> TxtOutcome {
+        probe::lookup_txt(SocketAddr::new(address, DNS_PORT), name)
+    }
+
+    fn detect_country(&self) -> Result<Detected, String> {
+        geo::detect()
     }
 
     fn announce(&self, message: &str) {
@@ -63,17 +78,42 @@ pub struct CheckReport<'a> {
     pub dataset_updated: Date,
     /// Day the verdict was evaluated for.
     pub as_of: Date,
-    /// Country the verdict is for, if one was given.
+    /// Country the verdict is for, if one is known.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub country: Option<&'a str>,
+    pub country: Option<String>,
+    /// How the country is known.
+    pub country_source: CountrySource,
     /// Where the resolver list came from: a file, or `--resolver`.
     pub resolver_source: String,
     /// True when no query was sent.
     pub offline: bool,
     #[serde(flatten)]
     pub assessment: Assessment<'a>,
-    /// One entry per query that was sent.
+    /// One entry per probe query that was sent.
     pub probes: Vec<ProbeReport>,
+    /// One entry per local resolver that was asked what it forwards to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forwarders: Vec<UpstreamReport>,
+}
+
+/// How the country in a report is known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CountrySource {
+    /// No country was given or asked for.
+    None,
+    /// Passed with `--country`.
+    Flag,
+    /// Detected with `--detect-country`.
+    Detected {
+        /// The endpoint that answered.
+        endpoint: &'static str,
+    },
+    /// `--detect-country` was given and detection failed.
+    Failed {
+        /// What went wrong.
+        reason: String,
+    },
 }
 
 /// Collects the evidence and builds the report.
@@ -92,7 +132,29 @@ pub fn run<'a>(
         }
     };
 
+    let (country, country_source) = if let Some(code) = &args.country {
+        (Some(code.clone()), CountrySource::Flag)
+    } else if args.detect_country && !args.offline {
+        env.announce(&format!(
+            "asking Cloudflare for your country with one HTTPS request to {}",
+            geo::ENDPOINTS.join(", then if needed ")
+        ));
+        match env.detect_country() {
+            Ok(found) => (
+                Some(found.country),
+                CountrySource::Detected {
+                    endpoint: found.endpoint,
+                },
+            ),
+            Err(reason) => (None, CountrySource::Failed { reason }),
+        }
+    } else {
+        (None, CountrySource::None)
+    };
+
     let mut probes = Vec::new();
+    let mut forwarders = Vec::new();
+    let mut seen_forwarders = Vec::new();
     if !args.offline {
         let targets = probe_targets(dataset, &system.addresses, MAX_PROBES);
         if !targets.is_empty() {
@@ -105,6 +167,34 @@ pub fn run<'a>(
         for target in targets {
             probes.push(env.probe(target));
         }
+
+        let locals = forwarder_targets(dataset, &system.addresses, MAX_FORWARDERS);
+        if !locals.is_empty() {
+            let list: Vec<String> = locals.iter().map(ToString::to_string).collect();
+            env.announce(&format!(
+                "asking the local resolver {} what it forwards to, with one DNS query each \
+                 for: {PROBE_NAME}, {}",
+                list.join(", "),
+                upstream::names(dataset).join(", ")
+            ));
+        }
+        for local in locals {
+            let health = env.probe(local);
+            // A resolver that does not resolve an ordinary name is not
+            // asked anything else.
+            let found = (health.result == ProbeResult::Serving).then(|| {
+                upstream::identify(dataset, local, &mut |name| env.lookup_txt(local, name))
+            });
+            seen_forwarders.push(ForwarderObservation {
+                address: local,
+                health: health.result,
+                upstream: found
+                    .as_ref()
+                    .map_or(Upstream::Unknown, UpstreamReport::upstream),
+            });
+            probes.push(health);
+            forwarders.extend(found);
+        }
     }
 
     let observations: Vec<ProbeObservation> = probes
@@ -114,14 +204,14 @@ pub fn run<'a>(
             result: p.result,
         })
         .collect();
-    let country = args.country.as_deref();
     let assessment = assess(
         dataset,
         Evidence {
             today,
-            country,
+            country: country.as_deref(),
             configured: &system.addresses,
             probes: &observations,
+            forwarders: &seen_forwarders,
         },
     );
 
@@ -130,10 +220,12 @@ pub fn run<'a>(
         dataset_updated: dataset.updated,
         as_of: today,
         country,
+        country_source,
         resolver_source: system.source,
         offline: args.offline,
         assessment,
         probes,
+        forwarders,
     })
 }
 
@@ -229,8 +321,25 @@ fn finding_text(resolver: &ResolverAssessment<'_>, country: Option<&str>) -> Str
                      without --offline"
                 .to_owned(),
         },
-        Finding::Forwarder => "a local address, such as a router or a local stub. Which \
-                               resolver it forwards to cannot be seen from this list"
+        Finding::Forwarder => match resolver.probe {
+            Some(ProbeResult::Serving) => "a local resolver, such as a router. It resolves \
+                                           names, but which resolver it forwards to could \
+                                           not be worked out"
+                .to_owned(),
+            Some(_) => "a local resolver, such as a router. It gave no usable answer, so \
+                        which resolver it forwards to is not known"
+                .to_owned(),
+            None => "a local address, such as a router or a local stub. Which resolver it \
+                     forwards to cannot be seen from this list"
+                .to_owned(),
+        },
+        Finding::ForwarderFailing => "a local resolver, such as a router, and it fails to \
+                                      resolve names right now. If it forwards to a resolver \
+                                      that has left this country, that is the cause"
+            .to_owned(),
+        Finding::ForwarderUpstreamNotListed => "a local resolver, such as a router. The \
+                                                resolver it forwards to is not known to be \
+                                                withdrawn"
             .to_owned(),
         Finding::NotListed => "not known to be withdrawn".to_owned(),
     }
@@ -262,13 +371,25 @@ pub fn write_human(out: &mut impl Write, report: &CheckReport<'_>) -> io::Result
     writeln!(out, "Verdict: {}", verdict_line(report.assessment.verdict))?;
     writeln!(out)?;
 
-    let country = report.country;
-    match country {
-        Some(code) => writeln!(out, "Country: {} (from --country)", escape(code))?,
-        None => writeln!(
+    let country = report.country.as_deref();
+    match (&report.country_source, country) {
+        (CountrySource::Detected { endpoint }, Some(code)) => writeln!(
             out,
-            "Country: not given. Pass --country CC (for example BE) to apply the dataset \
-             for your country."
+            "Country: {} (where Cloudflare places your public address, asked at {}; a VPN \
+             changes this)",
+            escape(code),
+            escape(endpoint)
+        )?,
+        (_, Some(code)) => writeln!(out, "Country: {} (from --country)", escape(code))?,
+        (CountrySource::Failed { reason }, None) => writeln!(
+            out,
+            "Country: could not be detected ({}). Pass --country CC (for example BE).",
+            escape(reason)
+        )?,
+        (_, None) => writeln!(
+            out,
+            "Country: not given. Pass --country CC (for example BE) or --detect-country to \
+             apply the dataset for your country."
         )?,
     }
 
@@ -287,9 +408,15 @@ pub fn write_human(out: &mut impl Write, report: &CheckReport<'_>) -> io::Result
         )?;
     }
     for resolver in resolvers {
-        match resolver.operator_name {
-            Some(name) => writeln!(out, "  {}  {}", resolver.address, escape(name))?,
-            None => writeln!(out, "  {}", resolver.address)?,
+        match (resolver.operator_name, resolver.forwards_to_name) {
+            (Some(name), _) => writeln!(out, "  {}  {}", resolver.address, escape(name))?,
+            (None, Some(name)) => writeln!(
+                out,
+                "  {}  local resolver, forwards to {}",
+                resolver.address,
+                escape(name)
+            )?,
+            (None, None) => writeln!(out, "  {}", resolver.address)?,
         }
         writeln!(out, "      {}", escape(&finding_text(resolver, country)))?;
         if let Some(probe) = report.probes.iter().find(|p| p.address == resolver.address) {
@@ -303,6 +430,14 @@ pub fn write_human(out: &mut impl Write, report: &CheckReport<'_>) -> io::Result
                 "      probe: {outcome} ({})",
                 escape(&probe_text(&probe.detail))
             )?;
+        }
+        if let Some(egress) = report
+            .forwarders
+            .iter()
+            .find(|f| f.address == resolver.address)
+            .and_then(|f| f.egress)
+        {
+            writeln!(out, "      its queries reach the internet from {egress}")?;
         }
     }
 
@@ -328,7 +463,10 @@ mod tests {
     struct Fake {
         resolvers: Vec<&'static str>,
         answer: fn(IpAddr) -> (ProbeResult, Detail),
+        txt: fn(&str) -> TxtOutcome,
+        country: Result<&'static str, &'static str>,
         probed: RefCell<Vec<IpAddr>>,
+        asked: RefCell<Vec<(IpAddr, String)>>,
         announced: RefCell<Vec<String>>,
     }
 
@@ -337,9 +475,22 @@ mod tests {
             Fake {
                 resolvers: resolvers.to_vec(),
                 answer,
+                txt: |_| TxtOutcome::Unusable,
+                country: Err("not asked in this test"),
                 probed: RefCell::new(Vec::new()),
+                asked: RefCell::new(Vec::new()),
                 announced: RefCell::new(Vec::new()),
             }
+        }
+
+        fn with_txt(mut self, txt: fn(&str) -> TxtOutcome) -> Self {
+            self.txt = txt;
+            self
+        }
+
+        fn with_country(mut self, country: Result<&'static str, &'static str>) -> Self {
+            self.country = country;
+            self
         }
     }
 
@@ -358,6 +509,21 @@ mod tests {
                 address,
                 result,
                 detail,
+            }
+        }
+
+        fn lookup_txt(&self, address: IpAddr, name: &str) -> TxtOutcome {
+            self.asked.borrow_mut().push((address, name.to_owned()));
+            (self.txt)(name)
+        }
+
+        fn detect_country(&self) -> Result<Detected, String> {
+            match self.country {
+                Ok(country) => Ok(Detected {
+                    country: country.to_owned(),
+                    endpoint: geo::ENDPOINTS[0],
+                }),
+                Err(reason) => Err(reason.to_owned()),
             }
         }
 
@@ -397,6 +563,7 @@ mod tests {
     fn args(country: Option<&str>, offline: bool, resolver: &[&str]) -> CheckArgs {
         CheckArgs {
             country: country.map(str::to_owned),
+            detect_country: false,
             as_of: None,
             json: false,
             offline,
@@ -417,15 +584,30 @@ mod tests {
     #[test]
     fn quad9_in_france_is_confirmed_by_the_probe() {
         let data = Dataset::embedded().unwrap();
-        let env = Fake::new(&["9.9.9.9", "192.168.1.1", "8.8.8.8"], refused);
+        let env = Fake::new(&["9.9.9.9", "192.168.1.1", "8.8.8.8"], |address| {
+            if address == ROUTER.parse::<IpAddr>().unwrap() {
+                serving(address)
+            } else {
+                refused(address)
+            }
+        });
         let args = args(Some("FR"), false, &[]);
         let report = run(&data, today(), &args, &env).unwrap();
         assert_eq!(report.assessment.verdict, Verdict::AffectedNow);
-        // Only the withdrawn resolver is probed, and it is announced first.
-        assert_eq!(*env.probed.borrow(), ["9.9.9.9".parse::<IpAddr>().unwrap()]);
+        // The withdrawn resolver and the router are asked, the unlisted
+        // public resolver is not, and each step is announced first.
+        assert_eq!(
+            *env.probed.borrow(),
+            ["9.9.9.9", ROUTER].map(|a| a.parse::<IpAddr>().unwrap())
+        );
         assert_eq!(
             *env.announced.borrow(),
-            ["sending one DNS query for example.com to: 9.9.9.9"]
+            [
+                "sending one DNS query for example.com to: 9.9.9.9",
+                "asking the local resolver 192.168.1.1 what it forwards to, with one DNS \
+                 query each for: example.com, whoami.ds.akahelp.net, proto.on.quad9.net, \
+                 debug.opendns.com"
+            ]
         );
         let text = human(&report);
         assert!(text.starts_with("Verdict: AFFECTED NOW\n"), "{text}");
@@ -434,7 +616,9 @@ mod tests {
             text.contains("withdrawn from FR since 2026-11-24, and it does not serve this network")
         );
         assert!(text.contains("probe: not serving (REFUSED over udp, extended error 18)"));
-        assert!(text.contains("  192.168.1.1\n      a local address"));
+        assert!(text.contains(
+            "  192.168.1.1\n      a local resolver, such as a router. It resolves names, but"
+        ));
         assert!(text.contains("  8.8.8.8\n      not known to be withdrawn"));
     }
 
@@ -474,7 +658,7 @@ mod tests {
     #[test]
     fn nothing_to_probe_means_no_network_and_no_announcement() {
         let data = Dataset::embedded().unwrap();
-        let env = Fake::new(&["8.8.8.8", "192.168.1.1", "194.242.2.2"], refused);
+        let env = Fake::new(&["8.8.8.8", "194.242.2.2"], refused);
         let args = args(Some("BE"), false, &[]);
         let report = run(&data, today(), &args, &env).unwrap();
         // Mullvad is shut down: the dataset decides, no query is needed.
@@ -484,14 +668,215 @@ mod tests {
         assert!(human(&report).contains("shut down everywhere on 2026-11-02"));
     }
 
+    const ROUTER: &str = "192.168.1.1";
+
+    fn txt(texts: &[&str]) -> TxtOutcome {
+        TxtOutcome::Records(texts.iter().map(|t| (*t).to_owned()).collect())
+    }
+
+    fn via_cloudflare(name: &str) -> TxtOutcome {
+        match name {
+            upstream::WHOAMI_NAME => txt(&["ns 162.158.201.33"]),
+            _ => TxtOutcome::Absent,
+        }
+    }
+
+    fn via_the_isp(name: &str) -> TxtOutcome {
+        match name {
+            upstream::WHOAMI_NAME => txt(&["ns 195.130.130.5"]),
+            _ => TxtOutcome::Absent,
+        }
+    }
+
     #[test]
-    fn a_router_only_list_is_inconclusive() {
+    fn a_router_only_list_is_inconclusive_offline() {
         let data = Dataset::embedded().unwrap();
-        let env = Fake::new(&["192.168.1.1"], refused);
+        let env = Fake::new(&[ROUTER], serving).with_txt(via_cloudflare);
+        let args = args(Some("BE"), true, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert_eq!(report.assessment.verdict, Verdict::Inconclusive);
+        assert!(env.probed.borrow().is_empty());
+        assert!(env.asked.borrow().is_empty());
+        assert!(env.announced.borrow().is_empty());
+        let text = human(&report);
+        assert!(text.starts_with("Verdict: INCONCLUSIVE\n"));
+        assert!(text.contains("cannot be seen from this list"));
+    }
+
+    #[test]
+    fn a_router_that_forwards_to_cloudflare_in_belgium_counts_the_days() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&[ROUTER], serving).with_txt(via_cloudflare);
+        let args = args(Some("BE"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert_eq!(
+            report.assessment.verdict,
+            Verdict::AffectedFrom {
+                date: "2027-01-09".parse().unwrap(),
+                days_left: 14
+            }
+        );
+        // Every question went to the router and to nothing else.
+        let router: IpAddr = ROUTER.parse().unwrap();
+        assert_eq!(*env.probed.borrow(), [router]);
+        let asked = env.asked.borrow();
+        assert!(asked.iter().all(|(address, _)| *address == router));
+        let names: Vec<&str> = asked.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(names, upstream::names(&data));
+
+        let text = human(&report);
+        assert!(text.contains("  192.168.1.1  local resolver, forwards to Cloudflare 1.1.1.1\n"));
+        assert!(text.contains("stops serving BE on 2027-01-09, in 14 days"));
+        assert!(text.contains("probe: serving (NOERROR over udp)"));
+        assert!(text.contains("its queries reach the internet from 162.158.201.33"));
+
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["resolvers"][0]["forwards_to"], "cloudflare");
+        assert_eq!(json["forwarders"][0]["address"], ROUTER);
+        assert_eq!(json["forwarders"][0]["egress"], "162.158.201.33");
+        assert_eq!(json["forwarders"][0]["operators"][0], "cloudflare");
+        assert_eq!(json["forwarders"][0]["conclusive"], true);
+        assert_eq!(
+            json["forwarders"][0]["lookups"][0]["name"],
+            upstream::WHOAMI_NAME
+        );
+        assert_eq!(json["forwarders"][0]["lookups"][0]["result"], "records");
+        assert_eq!(json["forwarders"][0]["lookups"][1]["result"], "absent");
+    }
+
+    #[test]
+    fn a_router_that_forwards_to_an_unlisted_resolver_is_an_all_clear() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&[ROUTER], serving).with_txt(via_the_isp);
+        let args = args(Some("BE"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert_eq!(report.assessment.verdict, Verdict::NotAffected);
+        let text = human(&report);
+        assert!(text.contains("The resolver it forwards to is not known to be withdrawn"));
+        assert!(text.contains("its queries reach the internet from 195.130.130.5"));
+    }
+
+    #[test]
+    fn a_router_that_cannot_be_identified_stays_inconclusive() {
+        let data = Dataset::embedded().unwrap();
+        // Fake::new answers every TXT question with "unusable".
+        let env = Fake::new(&[ROUTER], serving);
         let args = args(Some("BE"), false, &[]);
         let report = run(&data, today(), &args, &env).unwrap();
         assert_eq!(report.assessment.verdict, Verdict::Inconclusive);
-        assert!(human(&report).starts_with("Verdict: INCONCLUSIVE\n"));
+        assert!(human(&report).contains("could not be worked out"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["forwarders"][0]["conclusive"], false);
+    }
+
+    #[test]
+    fn a_failing_or_silent_router_is_asked_nothing_more() {
+        let data = Dataset::embedded().unwrap();
+        for (answer, verdict, phrase) in [
+            (
+                refused as fn(IpAddr) -> _,
+                Verdict::AffectedNow,
+                "it fails to resolve names right now",
+            ),
+            (silent, Verdict::Inconclusive, "It gave no usable answer"),
+        ] {
+            let env = Fake::new(&[ROUTER], answer).with_txt(via_cloudflare);
+            let args = args(Some("BE"), false, &[]);
+            let report = run(&data, today(), &args, &env).unwrap();
+            assert_eq!(report.assessment.verdict, verdict);
+            assert!(env.asked.borrow().is_empty());
+            assert!(report.forwarders.is_empty());
+            assert!(human(&report).contains(phrase), "{}", human(&report));
+        }
+    }
+
+    #[test]
+    fn the_number_of_local_resolvers_asked_is_capped() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(
+            &["192.168.1.1", "192.168.1.2", "10.0.0.1", "fe80::1"],
+            serving,
+        )
+        .with_txt(via_the_isp);
+        let args = args(Some("BE"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert_eq!(env.probed.borrow().len(), MAX_FORWARDERS);
+        assert_eq!(report.forwarders.len(), MAX_FORWARDERS);
+        // The ones that were not asked keep the verdict from being an
+        // all-clear.
+        assert_eq!(report.assessment.verdict, Verdict::Inconclusive);
+    }
+
+    fn detecting() -> CheckArgs {
+        CheckArgs {
+            detect_country: true,
+            ..args(None, false, &[])
+        }
+    }
+
+    #[test]
+    fn a_detected_country_is_used_and_its_origin_is_shown() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&["1.1.1.1"], serving).with_country(Ok("BE"));
+        let args = detecting();
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert!(matches!(
+            report.assessment.verdict,
+            Verdict::AffectedFrom { .. }
+        ));
+        assert_eq!(
+            env.announced.borrow()[0],
+            "asking Cloudflare for your country with one HTTPS request to \
+             https://1.1.1.1/cdn-cgi/trace, then if needed \
+             https://www.cloudflare.com/cdn-cgi/trace"
+        );
+        let text = human(&report);
+        assert!(text.contains(
+            "Country: BE (where Cloudflare places your public address, asked at \
+             https://1.1.1.1/cdn-cgi/trace; a VPN changes this)"
+        ));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["country"], "BE");
+        assert_eq!(json["country_source"]["kind"], "detected");
+        assert_eq!(
+            json["country_source"]["endpoint"],
+            "https://1.1.1.1/cdn-cgi/trace"
+        );
+    }
+
+    #[test]
+    fn failed_detection_leaves_the_country_unknown_and_says_why() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&["1.1.1.1"], silent).with_country(Err("timed out \u{1b}[2J"));
+        let args = detecting();
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert_eq!(report.country, None);
+        assert_eq!(report.assessment.verdict, Verdict::Inconclusive);
+        let text = human(&report);
+        assert!(text.contains("Country: could not be detected (timed out \\u{1b}[2J)."));
+        assert!(!text.contains('\u{1b}'));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["country_source"]["kind"], "failed");
+        assert!(json.get("country").is_none());
+    }
+
+    #[test]
+    fn detection_is_never_run_unless_asked_for() {
+        let data = Dataset::embedded().unwrap();
+        // The fake would report FR; nothing may ask it.
+        for args in [
+            args(None, false, &[]),
+            args(Some("BE"), false, &[]),
+            CheckArgs {
+                detect_country: true,
+                ..args(None, true, &[])
+            },
+        ] {
+            let env = Fake::new(&["8.8.8.8"], serving).with_country(Ok("FR"));
+            let report = run(&data, today(), &args, &env).unwrap();
+            assert_ne!(report.country.as_deref(), Some("FR"));
+            assert!(env.announced.borrow().is_empty());
+        }
     }
 
     #[test]
@@ -555,6 +940,8 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["format"], 1);
         assert_eq!(json["country"], "FR");
+        assert_eq!(json["country_source"]["kind"], "flag");
+        assert!(json.get("forwarders").is_none());
         assert_eq!(json["offline"], false);
         assert_eq!(json["resolver_source"], "/etc/resolv.conf");
         assert_eq!(json["verdict"]["state"], "affected_now");

@@ -6,7 +6,9 @@
 //! wrong verdict.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::net::IpAddr;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +26,7 @@ const MAX_WITHDRAWALS: usize = 4096;
 const MAX_ITEMS_PER_OPERATOR: usize = 256;
 const MAX_SOURCES: usize = 16;
 const MAX_TEXT_BYTES: usize = 1024;
+const MAX_PREFIXES: usize = 64;
 
 /// Archives whose snapshots are accepted in [`Source::archived`].
 const ARCHIVE_PREFIXES: [&str; 2] = ["https://web.archive.org/web/", "https://archive.ph/"];
@@ -119,6 +122,113 @@ pub enum Phase {
     Reversed,
 }
 
+/// An address block in CIDR notation, such as `162.158.0.0/15`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prefix {
+    network: IpAddr,
+    length: u8,
+}
+
+impl Prefix {
+    /// Whether `addr` lies inside this block. An IPv4-mapped IPv6 address
+    /// is compared as IPv4.
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        match (self.network, canonical_ip(addr)) {
+            (IpAddr::V4(network), IpAddr::V4(addr)) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.length))
+                    .unwrap_or(0);
+                u32::from(network) & mask == u32::from(addr) & mask
+            }
+            (IpAddr::V6(network), IpAddr::V6(addr)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.length))
+                    .unwrap_or(0);
+                u128::from(network) & mask == u128::from(addr) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for Prefix {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bad = || format!("{text:?} is not an address block such as 192.0.2.0/24");
+        if text.len() > 64 {
+            return Err(bad());
+        }
+        let (network, length) = text.split_once('/').ok_or_else(bad)?;
+        let network: IpAddr = network.parse().map_err(|_| bad())?;
+        if length.is_empty() || length.len() > 3 || !length.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        let length: u8 = length.parse().map_err(|_| bad())?;
+        let (max, host_bits_clear) = match network {
+            IpAddr::V4(v4) => (
+                32,
+                u32::from(v4)
+                    .checked_shl(u32::from(length))
+                    .is_none_or(|rest| rest == 0),
+            ),
+            IpAddr::V6(v6) => (
+                128,
+                u128::from(v6)
+                    .checked_shl(u32::from(length))
+                    .is_none_or(|rest| rest == 0),
+            ),
+        };
+        // A block wider than /8 would be a typing mistake, and host bits
+        // that are set usually are one too.
+        if length < 8 || length > max || !host_bits_clear {
+            return Err(bad());
+        }
+        Ok(Self { network, length })
+    }
+}
+
+impl fmt::Display for Prefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network, self.length)
+    }
+}
+
+impl Serialize for Prefix {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Prefix {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// A DNS name that only this operator's resolver answers with a TXT record.
+/// Asking a forwarding resolver, such as a router, for it shows whether the
+/// forwarder uses this operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Marker {
+    /// The name to ask for, lower case, no trailing dot.
+    pub name: String,
+    /// Where the operator documents the name.
+    pub source: Source,
+}
+
+/// The address blocks an operator's resolver sends its own queries from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Egress {
+    /// The blocks.
+    pub prefixes: Vec<Prefix>,
+    /// Where the operator publishes them.
+    pub source: Source,
+}
+
 /// A public resolver service and the names it is known by.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +254,12 @@ pub struct Operator {
     /// Where the status is documented. Required for discontinued operators.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
+    /// A name only this operator answers, to recognise it behind a router.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<Marker>,
+    /// The blocks its resolver queries from, to recognise it behind a router.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<Egress>,
 }
 
 /// One operator leaving one country.
@@ -289,6 +405,26 @@ impl Dataset {
             .find(|op| op.addresses.iter().any(|a| canonical_ip(*a) == addr))
     }
 
+    /// The operator whose resolver sends its queries from `addr`, if the
+    /// dataset knows the block. Only operators that still run are considered.
+    pub fn operator_for_egress(&self, addr: IpAddr) -> Option<&Operator> {
+        self.operators.iter().find(|op| {
+            op.status == OperatorStatus::Active
+                && op
+                    .egress
+                    .as_ref()
+                    .is_some_and(|egress| egress.prefixes.iter().any(|p| p.contains(addr)))
+        })
+    }
+
+    /// Operators that still run and have a marker name, with that name.
+    pub fn markers(&self) -> impl Iterator<Item = (&Operator, &str)> {
+        self.operators.iter().filter_map(|op| {
+            let marker = op.marker.as_ref()?;
+            (op.status == OperatorStatus::Active).then_some((op, marker.name.as_str()))
+        })
+    }
+
     /// Withdrawals for one country. `country` is matched ignoring ASCII case.
     pub fn withdrawals_for<'a>(&'a self, country: &'a str) -> impl Iterator<Item = &'a Withdrawal> {
         self.withdrawals
@@ -412,6 +548,19 @@ fn validate_operator(op: &Operator) -> Result<(), DatasetError> {
         validate_text("note", note)?;
     }
     validate_sources(&op.id, &op.sources)?;
+    if let Some(marker) = &op.marker {
+        validate_hostname(&marker.name)?;
+        validate_sources(&op.id, std::slice::from_ref(&marker.source))?;
+    }
+    if let Some(egress) = &op.egress {
+        if egress.prefixes.is_empty() || egress.prefixes.len() > MAX_PREFIXES {
+            return Err(invalid(format!(
+                "operator {} has no egress blocks or too many",
+                op.id
+            )));
+        }
+        validate_sources(&op.id, std::slice::from_ref(&egress.source))?;
+    }
     match (op.status, op.discontinued_on) {
         (OperatorStatus::Discontinued, None) => Err(invalid(format!(
             "operator {} is discontinued but has no discontinued_on",
@@ -526,6 +675,117 @@ sources = [
                 }
             }
         }
+    }
+
+    #[test]
+    fn prefixes_parse_and_match() {
+        let v4: Prefix = "162.158.0.0/15".parse().unwrap();
+        assert!(v4.contains("162.158.0.1".parse().unwrap()));
+        assert!(v4.contains("162.159.255.255".parse().unwrap()));
+        assert!(v4.contains("::ffff:162.158.3.4".parse().unwrap()));
+        assert!(!v4.contains("162.160.0.0".parse().unwrap()));
+        assert!(!v4.contains("2606:4700::1".parse().unwrap()));
+        assert_eq!(v4.to_string(), "162.158.0.0/15");
+
+        let v6: Prefix = "2a06:98c0::/29".parse().unwrap();
+        assert!(v6.contains("2a06:98c7:ffff::1".parse().unwrap()));
+        assert!(!v6.contains("2a06:98c8::1".parse().unwrap()));
+        assert!(!v6.contains("162.158.0.1".parse().unwrap()));
+
+        let host: Prefix = "192.0.2.7/32".parse().unwrap();
+        assert!(host.contains("192.0.2.7".parse().unwrap()));
+        assert!(!host.contains("192.0.2.8".parse().unwrap()));
+
+        for bad in [
+            "",
+            "192.0.2.0",
+            "192.0.2.0/",
+            "192.0.2.0/33",
+            "192.0.2.0/-1",
+            "192.0.2.0/+24",
+            "192.0.2.0/024x",
+            "192.0.2.1/24",
+            "0.0.0.0/0",
+            "10.0.0.0/7",
+            "2001:db8::/129",
+            "2001:db8::1/32",
+            "example/24",
+        ] {
+            assert!(bad.parse::<Prefix>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn embedded_markers_and_egress_blocks() {
+        let data = Dataset::embedded().unwrap();
+        let op = |ip: &str| {
+            data.operator_for_egress(ip.parse().unwrap())
+                .map(|op| op.id.as_str())
+        };
+        assert_eq!(op("162.158.10.20"), Some("cloudflare"));
+        assert_eq!(op("172.71.1.1"), Some("cloudflare"));
+        assert_eq!(op("2400:cb00:12:1024::a29e:1"), Some("cloudflare"));
+        assert_eq!(op("8.8.8.8"), None);
+        assert_eq!(op("192.168.1.1"), None);
+
+        let markers: Vec<(&str, &str)> = data
+            .markers()
+            .map(|(op, name)| (op.id.as_str(), name))
+            .collect();
+        assert_eq!(
+            markers,
+            [
+                ("quad9", "proto.on.quad9.net"),
+                ("opendns", "debug.opendns.com")
+            ]
+        );
+        // What tells operators apart must come from the operator itself.
+        for op in &data.operators {
+            let sources = op
+                .marker
+                .iter()
+                .map(|m| &m.source)
+                .chain(op.egress.iter().map(|e| &e.source));
+            for source in sources {
+                assert_eq!(source.kind, SourceKind::Operator, "{}", op.id);
+                assert!(source.retrieved <= data.updated, "{}", source.url);
+            }
+        }
+    }
+
+    #[test]
+    fn markers_and_egress_are_validated() {
+        let source = "source = { url = \"https://example.net/doc\", kind = \"operator\", retrieved = \"2026-12-17\" }";
+        let with = |extra: &str| {
+            MINIMAL.replacen("[[withdrawal]]", &format!("{extra}\n[[withdrawal]]"), 1)
+        };
+
+        let ok = with(&format!(
+            "[operator.marker]\nname = \"test.example.net\"\n{source}\n\
+             [operator.egress]\nprefixes = [\"198.51.100.0/24\"]\n{source}\n"
+        ));
+        let data = Dataset::from_toml(&ok).unwrap();
+        assert_eq!(data.markers().count(), 1);
+        assert!(
+            data.operator_for_egress("198.51.100.9".parse().unwrap())
+                .is_some()
+        );
+
+        let bad_name = with(&format!(
+            "[operator.marker]\nname = \"Bad Name\"\n{source}\n"
+        ));
+        assert!(message(Dataset::from_toml(&bad_name)).contains("lower-case"));
+        let no_blocks = with(&format!("[operator.egress]\nprefixes = []\n{source}\n"));
+        assert!(message(Dataset::from_toml(&no_blocks)).contains("egress"));
+        let bad_block = with(&format!(
+            "[operator.egress]\nprefixes = [\"198.51.100.1/24\"]\n{source}\n"
+        ));
+        assert!(Dataset::from_toml(&bad_block).is_err());
+        let http = with(&format!(
+            "[operator.marker]\nname = \"test.example.net\"\n{}\n",
+            source.replace("https://", "http://")
+        ));
+        assert!(message(Dataset::from_toml(&http)).contains("https"));
     }
 
     #[test]

@@ -8,11 +8,13 @@
 
 mod check;
 mod cli;
+mod geo;
 mod list;
 mod probe;
 mod render;
 mod scan;
 mod sysdns;
+mod upstream;
 mod walk;
 
 use std::io::{self, Write};

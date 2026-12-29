@@ -25,8 +25,10 @@ pub enum Command {
     ///
     /// Reads the system resolver list. Unless --offline is given, it then
     /// sends one DNS query for example.com to each configured resolver that
-    /// is known to have left a country, and says so first. Nothing else is
-    /// contacted and nothing is changed.
+    /// is known to have left a country, and asks a local resolver such as a
+    /// router a few fixed questions to learn what it forwards to. It says
+    /// what it sends before sending it. Nothing else is contacted unless
+    /// --detect-country is given, and nothing is changed.
     ///
     /// Exits with 1 when affected now, and with 3 when no all-clear can be
     /// given.
@@ -46,6 +48,12 @@ pub struct CheckArgs {
     /// it, only a probe can tell whether a resolver serves you.
     #[arg(long, value_name = "CC", value_parser = parse_country)]
     pub country: Option<String>,
+
+    /// Ask Cloudflare which country your public address is in, with one
+    /// HTTPS request to https://1.1.1.1/cdn-cgi/trace (or, if that fails,
+    /// to www.cloudflare.com). A VPN changes the answer.
+    #[arg(long, conflicts_with_all = ["country", "offline"])]
+    pub detect_country: bool,
 
     /// Evaluate as if today were this date (YYYY-MM-DD). Default: today, UTC.
     #[arg(long, value_name = "DATE", value_parser = parse_date)]

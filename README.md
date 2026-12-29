@@ -8,8 +8,9 @@ after court orders, and others have shut down. Devices and configs that
 hardcode them fail without an obvious explanation. `dnsgone` keeps a dated,
 sourced list of those withdrawals and tells you what applies to you.
 
-Status: early. `list`, `scan` and a first version of `check` work today.
-`check` does not yet detect your country or see through a router; see below.
+Status: early. `list`, `scan` and `check` work today. `check` can now see
+which resolver a home router forwards to and can look up your country; its
+limits are listed below.
 
 ## What it will and will not do
 
@@ -17,10 +18,12 @@ Status: early. `list`, `scan` and a first version of `check` work today.
 - It needs no administrator rights.
 - It sends no telemetry and has no update check.
 - `list` and `scan` use no network at all.
-- `check` sends at most one DNS query for `example.com` to each resolver
-  your machine is already set to use, and only to resolvers that are known
-  to have left a country. It prints the addresses before it sends anything,
-  and `--offline` sends nothing.
+- `check` sends DNS queries only to resolvers your machine is already set
+  to use, and only for a few fixed names: `example.com`, plus three test
+  names when the resolver is a router. It prints what it is about to send
+  before sending it, and `--offline` sends nothing.
+- `check --detect-country` makes one HTTPS request to Cloudflare. It never
+  happens unless you pass that flag.
 
 ## Install
 
@@ -31,12 +34,23 @@ checkout of this repository:
 cargo install --locked --path crates/dnsgone
 ```
 
+This needs a C compiler, because the TLS library used by
+`--detect-country` contains C and assembly code. To build without it, and
+without any HTTPS or TLS code at all:
+
+```sh
+cargo install --locked --no-default-features --path crates/dnsgone
+```
+
+Everything except `--detect-country` works the same in that build.
+
 ## Usage
 
 ### Am I affected
 
 ```sh
 dnsgone check --country BE        # this machine, in Belgium
+dnsgone check --detect-country    # ask Cloudflare which country I am in
 dnsgone check                     # no country: only a probe can tell
 dnsgone check --offline --country BE          # send nothing
 dnsgone check --resolver 1.1.1.1 --country BE # what my router uses
@@ -56,6 +70,20 @@ Replace the resolver before that date. `dnsgone list` shows which resolvers
 have left which country.
 ```
 
+Behind a home router the resolver list usually holds only the router. Then
+`check` asks the router what it forwards to:
+
+```text
+Verdict: AFFECTED FROM 2027-01-09 (in 11 days)
+
+Country: BE (from --country)
+Resolvers this machine is set to use (from /etc/resolv.conf):
+  192.168.1.1  local resolver, forwards to Cloudflare 1.1.1.1
+      stops serving BE on 2027-01-09, in 11 days
+      probe: serving (NOERROR over udp)
+      its queries reach the internet from 162.158.201.33
+```
+
 | Verdict | Meaning | Exit code |
 | --- | --- | --- |
 | Affected now | A configured resolver does not serve you today | 1 |
@@ -73,23 +101,57 @@ How it decides:
    sends one DNS query for `example.com` over UDP (TCP if the answer is
    truncated), with a 3 second timeout and one retry. A refusal, a server
    failure or an Extended DNS Error 15 to 18 counts as "not serving".
-3. It combines both with the dataset and the date. The worst resolver
-   decides.
+3. For a local resolver such as a router (at most two), it first asks for
+   `example.com`. If that fails with a refusal or a server failure, the
+   verdict is "Affected now": names do not resolve on this network,
+   whatever the cause. If it works, three more questions go to the router,
+   each a TXT lookup of a fixed name:
+   - `whoami.ds.akahelp.net`, a name run by Akamai whose answer is the
+     address the question arrived from. That is the public resolver behind
+     the router. It is compared with the address blocks Cloudflare
+     publishes for its resolver.
+   - `proto.on.quad9.net`, which only Quad9 answers.
+   - `debug.opendns.com`, which only OpenDNS answers.
 
-What it cannot see yet:
+   The answers are used to pick the operator and are not kept or printed,
+   apart from the resolver address shown above.
+4. It combines all of this with the dataset and the date. The worst
+   resolver decides.
 
-- **Your country.** Pass `--country`. Without it, the dataset is not applied
-  and only a probe result counts.
-- **What your router forwards to.** If the list holds only a local address
-  such as `192.168.1.1`, the verdict is "Inconclusive", never "Not
-  affected". Look up the upstream on your router and pass it with
-  `--resolver`.
-- Resolvers set per interface or per VPN, and DNS settings inside a browser.
+Your country:
+
+- `--country CC` is the reliable way to give it.
+- `--detect-country` makes one HTTPS request to
+  `https://1.1.1.1/cdn-cgi/trace`, and to
+  `https://www.cloudflare.com/cdn-cgi/trace` if the first fails, and reads
+  the country Cloudflare places your public address in. The certificate is
+  always verified, redirects are not followed, no proxy from the
+  environment is used, and nothing but a `dnsgone/VERSION` user agent is
+  sent. A VPN changes the answer. Cloudflare sees your public address, as
+  any website you visit does.
+- Without either, the dataset is not applied and only a probe counts.
+
+Limits:
+
+- A router is only an all-clear when every question got a clear answer and
+  none matched. Anything unclear stays "Inconclusive". You can always look
+  up the upstream on your router and pass it with `--resolver`.
+- A router with two upstream resolvers may show only the one it used during
+  the check.
+- Cloudflare is recognised by address blocks that cover all of Cloudflare,
+  so "forwards to Cloudflare 1.1.1.1" also matches Cloudflare's paid DNS
+  products.
+- If your router resolves names itself instead of forwarding, the address
+  shown as "its queries reach the internet from" is your own public address.
+- The system resolver list is not read on Windows yet; pass `--resolver`.
+- Not covered: resolvers set per interface or per VPN, and DNS settings
+  inside a browser.
 
 A timeout proves nothing, because a network that blocks outbound DNS looks
-the same, so it never turns into "not serving". Privacy: the probed
-resolver sees your public IP address and a query for `example.com`, exactly
-as it does for every lookup your machine already sends it.
+the same, so it never turns into "not serving". Privacy: a probed resolver
+sees your public IP address and a query for a fixed name, exactly as it
+does for every lookup your machine already sends it. Akamai's name servers
+see a query from your resolver, not from you.
 
 ### Find hardcoded resolvers
 

@@ -35,6 +35,30 @@ pub struct ProbeObservation {
     pub result: ProbeResult,
 }
 
+/// What asking a local resolver, such as a router, showed about the public
+/// resolver behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Upstream {
+    /// Not looked at, or the answers were not usable.
+    Unknown,
+    /// Every question got a clear answer and none pointed at an operator in
+    /// the dataset.
+    NotListed,
+    /// Ids of the dataset operators the local resolver forwards to.
+    Operators(Vec<String>),
+}
+
+/// What was observed about one local resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwarderObservation {
+    /// The local resolver address.
+    pub address: IpAddr,
+    /// Whether it resolves an ordinary name right now.
+    pub health: ProbeResult,
+    /// What it forwards to, as far as that could be seen.
+    pub upstream: Upstream,
+}
+
 /// Everything the verdict is based on.
 #[derive(Debug, Clone, Copy)]
 pub struct Evidence<'a> {
@@ -46,6 +70,9 @@ pub struct Evidence<'a> {
     pub configured: &'a [IpAddr],
     /// Probe results. Addresses that were not probed are simply absent.
     pub probes: &'a [ProbeObservation],
+    /// What local resolvers were seen to forward to. Local addresses that
+    /// were not asked are simply absent.
+    pub forwarders: &'a [ForwarderObservation],
 }
 
 /// The answer to "am I affected", most severe first.
@@ -130,8 +157,12 @@ pub enum Finding {
     /// not known: no country was given and no probe answered.
     CountryUnknown,
     /// A private or loopback address such as a router. What it forwards to
-    /// cannot be seen from the resolver list.
+    /// is not known.
     Forwarder,
+    /// A local resolver that fails to resolve an ordinary name right now.
+    ForwarderFailing,
+    /// A local resolver that forwards to a resolver outside the dataset.
+    ForwarderUpstreamNotListed,
     /// A public resolver that is not in the dataset.
     NotListed,
 }
@@ -142,7 +173,8 @@ impl Finding {
             Finding::Discontinued { .. }
             | Finding::WithdrawnConfirmed { .. }
             | Finding::WithdrawnUnconfirmed { .. }
-            | Finding::RefusedHere => Verdict::AffectedNow,
+            | Finding::RefusedHere
+            | Finding::ForwarderFailing => Verdict::AffectedNow,
             Finding::DiscontinuationPending { on, days_left } => Verdict::AffectedFrom {
                 date: on,
                 days_left,
@@ -156,7 +188,9 @@ impl Finding {
             },
             Finding::WithdrawnButServing { .. } => Verdict::AtRisk,
             Finding::CountryUnknown | Finding::Forwarder => Verdict::Inconclusive,
-            Finding::ServingHere | Finding::NotListed => Verdict::NotAffected,
+            Finding::ServingHere | Finding::NotListed | Finding::ForwarderUpstreamNotListed => {
+                Verdict::NotAffected
+            }
         }
     }
 }
@@ -172,6 +206,13 @@ pub struct ResolverAssessment<'a> {
     /// Display name of that operator.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operator_name: Option<&'a str>,
+    /// For a local resolver: id of the operator it was seen to forward to.
+    /// The finding is then about that operator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwards_to: Option<&'a str>,
+    /// Display name of that operator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwards_to_name: Option<&'a str>,
     /// Probe result for this address, if it was probed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probe: Option<ProbeResult>,
@@ -235,6 +276,25 @@ pub fn probe_targets(dataset: &Dataset, configured: &[IpAddr], limit: usize) -> 
     targets
 }
 
+/// Configured addresses that are local resolvers, such as a router, in the
+/// order given and without repeats. Asking them what they forward to sends
+/// queries only to a resolver the machine already uses.
+pub fn forwarder_targets(dataset: &Dataset, configured: &[IpAddr], limit: usize) -> Vec<IpAddr> {
+    let mut targets: Vec<IpAddr> = Vec::new();
+    for addr in configured.iter().map(|a| canonical_ip(*a)) {
+        if targets.len() >= limit {
+            break;
+        }
+        if is_local_address(addr)
+            && dataset.operator_for_address(addr).is_none()
+            && !targets.contains(&addr)
+        {
+            targets.push(addr);
+        }
+    }
+    targets
+}
+
 /// Combines the evidence into one verdict.
 pub fn assess<'a>(dataset: &'a Dataset, evidence: Evidence<'_>) -> Assessment<'a> {
     let mut resolvers: Vec<ResolverAssessment<'a>> = Vec::new();
@@ -242,21 +302,33 @@ pub fn assess<'a>(dataset: &'a Dataset, evidence: Evidence<'_>) -> Assessment<'a
         if resolvers.iter().any(|r| r.address == addr) {
             continue;
         }
-        let probe = evidence
+        let mut probe = evidence
             .probes
             .iter()
             .find(|p| canonical_ip(p.address) == addr)
             .map(|p| p.result);
         let operator = dataset.operator_for_address(addr);
+        let mut forwards_to = None;
         let finding = match operator {
             Some(op) => assess_operator(dataset, op, &evidence, probe),
-            None if is_local_address(addr) => Finding::Forwarder,
+            None if is_local_address(addr) => {
+                let seen = evidence
+                    .forwarders
+                    .iter()
+                    .find(|f| canonical_ip(f.address) == addr);
+                probe = seen.map(|f| f.health).or(probe);
+                let (finding, upstream) = assess_forwarder(dataset, &evidence, seen);
+                forwards_to = upstream;
+                finding
+            }
             None => Finding::NotListed,
         };
         resolvers.push(ResolverAssessment {
             address: addr,
             operator: operator.map(|op| op.id.as_str()),
             operator_name: operator.map(|op| op.name.as_str()),
+            forwards_to: forwards_to.map(|op| op.id.as_str()),
+            forwards_to_name: forwards_to.map(|op| op.name.as_str()),
             probe,
             finding,
         });
@@ -265,16 +337,51 @@ pub fn assess<'a>(dataset: &'a Dataset, evidence: Evidence<'_>) -> Assessment<'a
     let verdict = resolvers
         .iter()
         .map(|r| r.finding.verdict())
-        .max_by(|a, b| {
-            a.severity()
-                .cmp(&b.severity())
-                // Of two future dates, the earlier one matters.
-                .then_with(|| days_left(*b).cmp(&days_left(*a)))
-        })
+        .max_by(|a, b| worse(*a, *b))
         // No resolver list at all: nothing can be said.
         .unwrap_or(Verdict::Inconclusive);
 
     Assessment { verdict, resolvers }
+}
+
+/// Orders verdicts so that the greater one is the one to report.
+fn worse(a: Verdict, b: Verdict) -> std::cmp::Ordering {
+    a.severity()
+        .cmp(&b.severity())
+        // Of two future dates, the earlier one matters.
+        .then_with(|| days_left(b).cmp(&days_left(a)))
+}
+
+/// What a local resolver means for the verdict, and the operator behind it
+/// if one was recognised.
+fn assess_forwarder<'a>(
+    dataset: &'a Dataset,
+    evidence: &Evidence<'_>,
+    seen: Option<&ForwarderObservation>,
+) -> (Finding, Option<&'a Operator>) {
+    let Some(seen) = seen else {
+        return (Finding::Forwarder, None);
+    };
+    // It fails for an ordinary name: that is a fact about this network,
+    // whatever sits behind it.
+    if seen.health == ProbeResult::NotServing {
+        return (Finding::ForwarderFailing, None);
+    }
+    match &seen.upstream {
+        Upstream::Unknown => (Finding::Forwarder, None),
+        Upstream::NotListed => (Finding::ForwarderUpstreamNotListed, None),
+        Upstream::Operators(ids) => ids
+            .iter()
+            .filter_map(|id| dataset.operator(id))
+            .map(|op| {
+                // The local resolver's own health stands in for a probe of
+                // the operator: it is what this machine actually gets.
+                let finding = assess_operator(dataset, op, evidence, Some(seen.health));
+                (finding, Some(op))
+            })
+            .max_by(|a, b| worse(a.0.verdict(), b.0.verdict()))
+            .unwrap_or((Finding::Forwarder, None)),
+    }
 }
 
 fn days_left(verdict: Verdict) -> i64 {
@@ -319,6 +426,8 @@ fn assess_operator(
         (Some((since, Phase::InEffect)), _) => Finding::WithdrawnUnconfirmed { since },
         // A refusal is a fact about this network, whatever the dataset says.
         (_, Some(ProbeResult::NotServing)) => Finding::RefusedHere,
+        // An operator that has left nowhere has nothing to report.
+        _ if withdrawals().next().is_none() => Finding::NotListed,
         (Some((effective, Phase::Pending { days_left })), _) => Finding::WithdrawalPending {
             effective,
             days_left,
@@ -430,12 +539,155 @@ sources = [
                 country,
                 configured: &configured,
                 probes: &probes,
+                forwarders: &[],
             },
         );
         (
             assessment.verdict,
             assessment.resolvers.iter().map(|r| r.finding).collect(),
         )
+    }
+
+    const ROUTER: &str = "192.168.1.1";
+
+    fn behind_router(
+        country: Option<&str>,
+        health: ProbeResult,
+        upstream: Upstream,
+    ) -> (Verdict, Finding, Option<String>) {
+        let data = data();
+        let forwarders = [ForwarderObservation {
+            address: ip(ROUTER),
+            health,
+            upstream,
+        }];
+        let assessment = assess(
+            &data,
+            Evidence {
+                today: d("2026-12-26"),
+                country,
+                configured: &[ip(ROUTER)],
+                probes: &[],
+                forwarders: &forwarders,
+            },
+        );
+        let resolver = &assessment.resolvers[0];
+        assert_eq!(resolver.probe, Some(health));
+        (
+            assessment.verdict,
+            resolver.finding,
+            resolver.forwards_to.map(str::to_owned),
+        )
+    }
+
+    fn ops(ids: &[&str]) -> Upstream {
+        Upstream::Operators(ids.iter().map(|id| (*id).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_router_that_forwards_to_a_leaver_is_judged_like_the_leaver() {
+        let (verdict, finding, to) =
+            behind_router(Some("BE"), ProbeResult::Serving, ops(&["leaver"]));
+        assert_eq!(
+            verdict,
+            Verdict::AffectedFrom {
+                date: d("2027-01-09"),
+                days_left: 14
+            }
+        );
+        assert!(matches!(finding, Finding::WithdrawalPending { .. }));
+        assert_eq!(to.as_deref(), Some("leaver"));
+
+        // Withdrawn here already, yet names still resolve through the router.
+        let (verdict, finding, _) =
+            behind_router(Some("FR"), ProbeResult::Serving, ops(&["leaver"]));
+        assert_eq!(verdict, Verdict::AtRisk);
+        assert!(matches!(finding, Finding::WithdrawnButServing { .. }));
+
+        // A country the leaver still serves.
+        let (verdict, finding, to) =
+            behind_router(Some("NL"), ProbeResult::Serving, ops(&["leaver"]));
+        assert_eq!(verdict, Verdict::NotAffected);
+        assert_eq!(finding, Finding::ServingHere);
+        assert_eq!(to.as_deref(), Some("leaver"));
+
+        // No country: it works now, which is all that can be said.
+        let (verdict, _, _) = behind_router(None, ProbeResult::Serving, ops(&["leaver"]));
+        assert_eq!(verdict, Verdict::NotAffected);
+    }
+
+    #[test]
+    fn of_two_upstreams_the_worse_one_decides() {
+        let (verdict, _, to) = behind_router(
+            Some("BE"),
+            ProbeResult::Serving,
+            ops(&["stayer", "leaver", "no-such-operator"]),
+        );
+        assert!(matches!(verdict, Verdict::AffectedFrom { .. }));
+        assert_eq!(to.as_deref(), Some("leaver"));
+
+        let (verdict, finding, to) =
+            behind_router(Some("BE"), ProbeResult::Serving, ops(&["stayer"]));
+        assert_eq!(verdict, Verdict::NotAffected);
+        assert_eq!(finding, Finding::NotListed);
+        assert_eq!(to.as_deref(), Some("stayer"));
+    }
+
+    #[test]
+    fn a_router_with_an_unlisted_upstream_is_an_all_clear() {
+        let (verdict, finding, to) =
+            behind_router(Some("BE"), ProbeResult::Serving, Upstream::NotListed);
+        assert_eq!(verdict, Verdict::NotAffected);
+        assert_eq!(finding, Finding::ForwarderUpstreamNotListed);
+        assert_eq!(to, None);
+    }
+
+    #[test]
+    fn a_router_that_could_not_be_identified_stays_inconclusive() {
+        for upstream in [Upstream::Unknown, ops(&[]), ops(&["no-such-operator"])] {
+            for health in [ProbeResult::Serving, ProbeResult::NoAnswer] {
+                let (verdict, finding, to) = behind_router(Some("BE"), health, upstream.clone());
+                assert_eq!(verdict, Verdict::Inconclusive);
+                assert_eq!(finding, Finding::Forwarder);
+                assert_eq!(to, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failing_router_is_affected_now_whatever_is_behind_it() {
+        for upstream in [Upstream::Unknown, Upstream::NotListed, ops(&["stayer"])] {
+            let (verdict, finding, _) =
+                behind_router(Some("NL"), ProbeResult::NotServing, upstream);
+            assert_eq!(verdict, Verdict::AffectedNow);
+            assert_eq!(finding, Finding::ForwarderFailing);
+        }
+    }
+
+    #[test]
+    fn forwarder_targets_are_local_distinct_and_limited() {
+        let data = data();
+        let configured: Vec<IpAddr> = [
+            "192.168.1.1",
+            LEAVER,
+            "192.168.1.1",
+            "8.8.8.8",
+            "::ffff:192.168.1.1",
+            "fe80::1",
+            "127.0.0.53",
+        ]
+        .iter()
+        .map(|s| ip(s))
+        .collect();
+        assert_eq!(
+            forwarder_targets(&data, &configured, 8),
+            [ip("192.168.1.1"), ip("fe80::1"), ip("127.0.0.53")]
+        );
+        assert_eq!(
+            forwarder_targets(&data, &configured, 1),
+            [ip("192.168.1.1")]
+        );
+        assert!(forwarder_targets(&data, &configured, 0).is_empty());
     }
 
     #[test]
@@ -672,6 +924,7 @@ sources = [
                 country: Some("BE"),
                 configured: &configured,
                 probes: &[],
+                forwarders: &[],
             },
         );
         let json = serde_json::to_value(&assessment).unwrap();

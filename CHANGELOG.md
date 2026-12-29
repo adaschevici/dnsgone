@@ -8,11 +8,23 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `dnsgone check` sees through a router: a local resolver is asked what it
+  forwards to, using Akamai's "who asked" name and the test names that
+  Quad9 and Cisco document, and is then judged like the operator behind
+  it. A local resolver that fails to resolve names gives "Affected now".
+- `dnsgone check --detect-country`: one HTTPS request to Cloudflare's trace
+  page to learn the country. Off unless asked for. Built by the default
+  `detect-country` feature; `--no-default-features` leaves out the HTTPS
+  client and the TLS library.
+- Dataset: operators can carry a `marker` name and `egress` address blocks,
+  each with the operator's own documentation as source. Added for Quad9,
+  OpenDNS and Cloudflare.
+- `check --json` gains `country_source`, `forwarders` and, per resolver,
+  `forwards_to`.
 - `dnsgone check`, first version: reads the system resolver list (Linux,
   macOS, other Unix), probes configured resolvers that have left a country
   with one DNS query each, and gives one verdict. Supports `--country`,
-  `--as-of`, `--json`, `--offline` and `--resolver`. Country detection and
-  seeing through a router are not implemented yet.
+  `--as-of`, `--json`, `--offline` and `--resolver`.
 - `dnsgone scan`: finds withdrawn resolvers hardcoded in files and
   directories, tells settings from mentions, and exits with 1 on findings.
   Supports `--country`, `--as-of`, `--json`, `--fail-on` and `--no-ignore`.

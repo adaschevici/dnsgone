@@ -130,6 +130,29 @@ fn json_output_is_machine_readable() {
 }
 
 #[test]
+fn json_says_how_the_country_is_known() {
+    let (_, stdout, _) = check(&["--offline", "--json", "--resolver", "8.8.8.8"]);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["country_source"]["kind"], "none");
+    assert!(report.get("country").is_none());
+    assert!(report.get("forwarders").is_none());
+
+    let (_, stdout, _) = check(&[
+        "--offline",
+        "--json",
+        "--country",
+        "be",
+        "--resolver",
+        "192.168.1.1",
+    ]);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["country"], "BE");
+    assert_eq!(report["country_source"]["kind"], "flag");
+    assert_eq!(report["verdict"]["state"], "inconclusive");
+    assert_eq!(report["resolvers"][0]["finding"]["kind"], "forwarder");
+}
+
+#[test]
 fn bad_arguments_are_usage_errors() {
     for args in [
         vec!["--resolver", "dns.quad9.net"],
@@ -137,6 +160,15 @@ fn bad_arguments_are_usage_errors() {
         vec!["--resolver", "1.1.1.1.1"],
         vec!["--country", "Belgium"],
         vec!["--as-of", "tomorrow"],
+        // Detection needs the network and replaces --country.
+        vec!["--detect-country", "--offline", "--resolver", "8.8.8.8"],
+        vec![
+            "--detect-country",
+            "--country",
+            "BE",
+            "--resolver",
+            "8.8.8.8",
+        ],
     ] {
         let (code, stdout, stderr) = check(&args);
         assert_eq!(code, 2, "{args:?}");
