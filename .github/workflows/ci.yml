@@ -75,6 +75,27 @@ jobs:
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - run: cargo build --locked -p dnsgone-core --target wasm32-unknown-unknown
 
+  fuzz:
+    name: fuzz targets build and run briefly
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          workspaces: fuzz
+      # Pinned: an unpinned install would run whatever was published last.
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      # A short run from the seed inputs. It catches a target that no longer
+      # builds and the shallow crashes; long runs are done by hand.
+      - run: |
+          for target in dataset scan text; do
+            mkdir -p "fuzz/corpus/${target}"
+            cargo fuzz run "${target}" "fuzz/corpus/${target}" "fuzz/seeds/${target}" -- -max_total_time=30 -max_len=4096
+          done
+
   supply-chain:
     name: audit and deny
     runs-on: ubuntu-24.04

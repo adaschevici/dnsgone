@@ -1,0 +1,22 @@
+# cargo-about configuration: which licences may appear in a release binary.
+# Keep in step with deny.toml. Used by the release workflow to write
+# THIRD-PARTY-LICENSES.html, which ships next to the binary.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "BSD-3-Clause",
+    "Zlib",
+    "ISC",
+    "CDLA-Permissive-2.0",
+]
+# Only what ends up in a shipped binary.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

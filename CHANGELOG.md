@@ -8,6 +8,13 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- Fuzz targets for the dataset parser, the file scanner and the date and
+  address block parsers (`fuzz/`), and property tests for the DNS answer,
+  resolver configuration and trace page parsers.
+- `SECURITY.md`, and a release workflow that builds binaries for Linux,
+  macOS and Windows with a fixed compiler, writes `SHA256SUMS`, a build
+  provenance attestation and third-party licence notices, and creates a
+  draft release.
 - `dnsgone check` sees through a router: a local resolver is asked what it
   forwards to, using Akamai's "who asked" name and the test names that
   Quad9 and Cisco document, and is then judged like the operator behind

@@ -36,6 +36,7 @@ ureq = { version = "3.6.1", default-features = false, features = ["rustls-no-pro
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
+proptest = "1.12.0"
 tempfile = "3.27.0"
 
 [target.'cfg(unix)'.dependencies]

@@ -172,4 +172,27 @@ mod tests {
             .collect();
         assert_eq!(parse_resolv_conf(&text).len(), MAX_RESOLVERS);
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Any text gives a bounded list of distinct addresses.
+        #[test]
+        fn any_text_gives_a_bounded_list(text in "(?s).{0,400}") {
+            let addresses = parse_resolv_conf(&text);
+            prop_assert!(addresses.len() <= MAX_RESOLVERS);
+        }
+
+        /// Lines built from the words the format uses.
+        #[test]
+        fn resolv_conf_shaped_text_never_panics(
+            lines in proptest::collection::vec(
+                "(nameserver|search|options|#|;)?[ \t]{0,3}[0-9a-fx:.%/ -]{0,40}",
+                0..40,
+            ),
+        ) {
+            let addresses = parse_resolv_conf(&lines.join("\n"));
+            prop_assert!(addresses.len() <= MAX_RESOLVERS);
+        }
+    }
 }

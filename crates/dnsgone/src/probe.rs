@@ -818,4 +818,41 @@ mod tests {
         let parsed = parse_response(7, &bytes).unwrap();
         assert_eq!(parsed.extended_errors.len(), MAX_EXTENDED_ERRORS);
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// Arbitrary bytes are never an answer and never a panic.
+        #[test]
+        fn random_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..600)) {
+            let _ = parse_response(0x1234, &bytes);
+            let _ = parse_response_for(0x1234, "marker.example.net", Rtype::TXT, &bytes);
+        }
+
+        /// A valid answer with bytes changed parses or is rejected, never
+        /// panics, and stays inside the limits.
+        #[test]
+        fn damaged_answers_never_panic(
+            edits in proptest::collection::vec((any::<proptest::sample::Index>(), any::<u8>()), 1..8),
+            cut in any::<proptest::sample::Index>(),
+        ) {
+            let query = build_query_for(7, "marker.example.net", Rtype::TXT).unwrap();
+            let strings: [&[u8]; 2] = [b"ns", b"192.0.2.77"];
+            let mut bytes = txt_response(&query, Rcode::NOERROR, &[&strings, &strings]);
+            for (index, value) in edits {
+                let at = index.index(bytes.len());
+                bytes[at] = value;
+            }
+            bytes.truncate(cut.index(bytes.len() + 1));
+            if let Ok(parsed) = parse_response_for(7, "marker.example.net", Rtype::TXT, &bytes) {
+                prop_assert!(parsed.texts.len() <= MAX_TXT_RECORDS);
+                prop_assert!(parsed.texts.iter().all(|t| t.len() <= MAX_TXT_BYTES * 3));
+                prop_assert!(parsed.extended_errors.len() <= MAX_EXTENDED_ERRORS);
+                let _ = classify(&parsed);
+                let _ = txt_outcome(&parsed);
+            }
+        }
+    }
 }

@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>dnsgone: third-party licences</title>
+<style>
+body { font-family: sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+pre { white-space: pre-wrap; background: #f4f4f4; padding: 1rem; }
+</style>
+</head>
+<body>
+<h1>Third-party licences</h1>
+<p>dnsgone is built from the following open source packages. Each licence
+text is followed by the packages it applies to.</p>
+<h2>Overview</h2>
+<ul>
+{{#each overview}}
+<li>{{name}} ({{count}})</li>
+{{/each}}
+</ul>
+<h2>Licence texts</h2>
+{{#each licenses}}
+<h3>{{name}}</h3>
+<ul>
+{{#each used_by}}
+<li>{{crate.name}} {{crate.version}}</li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</body>
+</html>

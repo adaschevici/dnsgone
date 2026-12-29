@@ -1,0 +1,22 @@
+schema = 1
+updated = "2026-12-17"
+
+[[operator]]
+id = "example"
+name = "Example DNS"
+status = "active"
+addresses = ["192.0.2.53"]
+hostnames = ["dns.example.net"]
+
+[operator.egress]
+prefixes = ["198.51.100.0/24"]
+source = { url = "https://example.net/doc", kind = "operator", retrieved = "2026-12-17" }
+
+[[withdrawal]]
+operator = "example"
+country = "BE"
+effective = "2027-01-02"
+status = "announced"
+sources = [
+    { url = "https://example.net/notice", kind = "operator", retrieved = "2026-12-17" },
+]

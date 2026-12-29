@@ -318,4 +318,18 @@ mod tests {
             Upstream::Operators(vec!["quad9".to_owned()])
         );
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Whatever a resolver answers, the address taken from it is public.
+        #[test]
+        fn a_whoami_answer_never_yields_a_local_address(
+            records in proptest::collection::vec("(ns )?[0-9a-f:. ]{0,40}", 0..6),
+        ) {
+            if let Some(address) = whoami_address(&records) {
+                prop_assert!(!is_local_address(address));
+            }
+        }
+    }
 }

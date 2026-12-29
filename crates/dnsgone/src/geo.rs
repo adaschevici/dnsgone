@@ -171,4 +171,27 @@ mod tests {
         assert!(ENDPOINTS.iter().all(|e| e.starts_with("https://")));
         assert!(ENDPOINTS.iter().all(|e| e.ends_with("/cdn-cgi/trace")));
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Whatever the server sends, the result is nothing or a country
+        /// code of exactly two upper-case letters.
+        #[test]
+        fn any_body_gives_nothing_or_a_country_code(body in "(?s).{0,300}") {
+            if let Some(country) = parse_trace(&body) {
+                prop_assert!(is_country_code(&country));
+            }
+        }
+
+        #[test]
+        fn trace_shaped_bodies_never_panic(
+            lines in proptest::collection::vec("(loc|ip|colo|tls)?=?[A-Za-z0-9.:\u{e9}\u{1b} ]{0,6}", 0..20),
+        ) {
+            if let Some(country) = parse_trace(&lines.join("\n")) {
+                prop_assert!(is_country_code(&country));
+                prop_assert_ne!(country, "XX");
+            }
+        }
+    }
 }

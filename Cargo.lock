@@ -297,6 +297,7 @@ dependencies = [
  "getrandom 0.4.4",
  "ignore",
  "libc",
+ "proptest",
  "rustls",
  "serde",
  "serde_json",

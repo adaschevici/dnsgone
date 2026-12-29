@@ -269,6 +269,29 @@ Development uses the nightly toolchain named in `rust-toolchain.toml`. The
 code uses no unstable features and also builds on stable Rust 1.97 or newer;
 CI checks both.
 
+### Fuzzing
+
+Every parser of untrusted input is covered by property tests, which run
+with `cargo test`. The parsers in the core crate also have
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets in `fuzz/`:
+
+```sh
+cargo install cargo-fuzz --locked
+cargo fuzz run dataset fuzz/corpus/dataset fuzz/seeds/dataset
+cargo fuzz run scan fuzz/corpus/scan fuzz/seeds/scan
+cargo fuzz run text fuzz/corpus/text fuzz/seeds/text
+```
+
+`fuzz/seeds/` holds the starting inputs and is kept in the repository;
+`fuzz/corpus/` is where the fuzzer saves what it finds and is not. An input
+that crashes a target belongs in a regression test.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability and how to
+verify a release. Releases carry SHA-256 checksums, a build provenance
+attestation and the licence texts of every package in the binary.
+
 ## Licence
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
