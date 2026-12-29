@@ -33,6 +33,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The build without the HTTPS client must stay clean too.
       - run: cargo clippy -p dnsgone --all-targets --locked --no-default-features -- -D warnings
+      # What `cargo publish` would upload must build on its own.
+      - run: cargo package --workspace --locked
 
   test:
     name: test (${{ matrix.os }})

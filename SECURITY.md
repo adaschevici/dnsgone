@@ -62,6 +62,8 @@ of the machine's DNS, with or without dnsgone.
 Each release carries a `SHA256SUMS` file and a build provenance
 attestation made by GitHub Actions.
 
+Check the download against the checksums:
+
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS        # Linux
 shasum -a 256 --check --ignore-missing SHA256SUMS    # macOS
@@ -74,17 +76,13 @@ The checksums show that the download is intact. The attestation shows where
 it was built. With the [GitHub CLI](https://cli.github.com/):
 
 ```sh
-gh attestation verify dnsgone-*.tar.gz --repo OWNER/REPOSITORY
+gh attestation verify dnsgone-*.tar.gz --repo adaschevici/dnsgone
 ```
 
-The command confirms that the archive was built by this repository's
-release workflow from the tagged commit. Without the GitHub CLI, the same
+The command confirms that the archive was built by this repository's release
+workflow from the tagged commit. Without the GitHub CLI, the same
 attestations are listed in the repository under **Actions**, then
 **Attestations**, where each entry shows the SHA-256 of the file it covers.
-
-Replace `adaschevici/dnsgone` with the path of this repository on GitHub. The
-second command confirms that the archive was built by this repository's
-release workflow from the tagged commit.
 
 The binaries are not signed with an Apple or Microsoft certificate, so
 macOS Gatekeeper and Windows SmartScreen will warn about them. Building

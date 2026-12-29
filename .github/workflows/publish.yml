@@ -1,0 +1,69 @@
+name: Publish to crates.io
+
+# Runs when a release is published on GitHub, that is when the draft made by
+# the Release workflow is published by hand. A version on crates.io cannot
+# be replaced or removed, only yanked, so this never runs on its own.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RELEASE_TOOLCHAIN: "1.97.0"
+
+jobs:
+  crates-io:
+    name: cargo publish
+    # Pre-releases stay on GitHub only.
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    # The token lives in this environment, not in the repository secrets, so
+    # no other workflow or job can read it. Add yourself as a required
+    # reviewer in the environment settings for one more confirmation.
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - name: Compare the tag with Cargo.toml
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if [ "v${version}" != "${TAG}" ]; then
+            echo "tag ${TAG} does not match workspace version ${version}" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal
+      # Packages and builds both crates without uploading anything.
+      - run: cargo "+$RELEASE_TOOLCHAIN" package --workspace --locked
+      # The library first: the binary depends on it. Each step is skipped if
+      # that version is already on crates.io, so a failed run can be re-run.
+      - name: Publish dnsgone-core
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if curl -fsS -o /dev/null -A "dnsgone-release-workflow" "https://crates.io/api/v1/crates/dnsgone-core/${VERSION}"; then
+            echo "dnsgone-core ${VERSION} is already published"
+          else
+            cargo "+$RELEASE_TOOLCHAIN" publish --locked -p dnsgone-core
+          fi
+      - name: Publish dnsgone
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if curl -fsS -o /dev/null -A "dnsgone-release-workflow" "https://crates.io/api/v1/crates/dnsgone/${VERSION}"; then
+            echo "dnsgone ${VERSION} is already published"
+          else
+            cargo "+$RELEASE_TOOLCHAIN" publish --locked -p dnsgone
+          fi

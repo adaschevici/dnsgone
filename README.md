@@ -277,6 +277,7 @@ with `cargo test`. The parsers in the core crate also have
 
 ```sh
 cargo install cargo-fuzz --locked
+mkdir -p fuzz/corpus/dataset fuzz/corpus/scan fuzz/corpus/text
 cargo fuzz run dataset fuzz/corpus/dataset fuzz/seeds/dataset
 cargo fuzz run scan fuzz/corpus/scan fuzz/seeds/scan
 cargo fuzz run text fuzz/corpus/text fuzz/seeds/text

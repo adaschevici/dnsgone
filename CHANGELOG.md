@@ -8,6 +8,8 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- A workflow that publishes both crates to crates.io when a GitHub release
+  is published, and a packaging check in CI.
 - Fuzz targets for the dataset parser, the file scanner and the date and
   address block parsers (`fuzz/`), and property tests for the DNS answer,
   resolver configuration and trace page parsers.
