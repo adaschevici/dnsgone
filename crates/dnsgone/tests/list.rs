@@ -87,3 +87,10 @@ fn bad_arguments_exit_with_2_and_explain_on_stderr() {
         assert!(!output.stderr.is_empty(), "{args:?} was silent");
     }
 }
+
+#[test]
+fn list_shows_a_restored_service_as_reversed() {
+    let out = stdout(&["list", "--country", "PT", "--as-of", "2026-12-30"]);
+    assert!(out.contains("reversed, service restored"), "{out}");
+    assert!(out.contains("PT  2024-06-28  Cisco OpenDNS"), "{out}");
+}

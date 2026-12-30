@@ -14,6 +14,10 @@ All notable changes to this project are recorded here. The format follows
   `not_sent`), and the verdict is never an all-clear. Before, a network
   that dropped every query could keep a run going for a few minutes.
 
+- Dataset: OpenDNS in Portugal, withdrawn on 2024-06-28 and restored on
+  2024-07-23 according to Cisco. It is listed as reversed, so it shows in
+  `list` and never counts as a finding.
+
 ### Changed
 
 - The crates.io workflow uses Trusted Publishing: a token that crates.io

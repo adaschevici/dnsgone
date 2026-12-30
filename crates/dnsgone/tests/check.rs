@@ -201,3 +201,26 @@ fn the_time_limit_must_be_between_1_and_600_seconds() {
         assert_eq!(code, 0, "{value:?}: {stderr}");
     }
 }
+
+#[test]
+fn a_reversed_withdrawal_is_an_all_clear_for_that_country() {
+    // OpenDNS left Portugal in June 2024 and came back a month later.
+    let (code, stdout, stderr) = check(&[
+        "--offline",
+        "--country",
+        "PT",
+        "--resolver",
+        "208.67.222.222",
+    ]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.starts_with("Verdict: NOT AFFECTED\n"), "{stdout}");
+    // The same resolver in France, where it did not come back.
+    let (code, stdout, _) = check(&[
+        "--offline",
+        "--country",
+        "FR",
+        "--resolver",
+        "208.67.222.222",
+    ]);
+    assert_eq!(code, 1, "{stdout}");
+}

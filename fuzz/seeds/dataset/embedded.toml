@@ -22,7 +22,7 @@
 #   egress     the address blocks the operator's resolver sends its own
 #              queries from, as published by the operator
 schema = 1
-updated = "2026-12-29"
+updated = "2026-12-30"
 
 [[operator]]
 id = "cloudflare"
@@ -247,11 +247,23 @@ operator = "opendns"
 country = "FR"
 effective = "2024-06-28"
 status = "active"
-note = "Cisco's notice covers France and certain French territories. It also named Portugal, which is not listed here."
+note = "Cisco's notice covers France and certain French territories. It also named Portugal, where service has since returned; see the entry for PT."
 sources = [
     { url = "https://support.opendns.com/hc/en-us/articles/27951404269204-OpenDNS-Service-Not-Available-To-Users-In-France-and-Portugal", kind = "operator", retrieved = "2026-12-24", archived = "https://web.archive.org/web/20240703050647/https://support.opendns.com/hc/en-us/articles/27951404269204-OpenDNS-Service-Not-Available-To-Users-In-France-and-Portugal" },
     { url = "https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20261217072540/https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm" },
     { url = "https://ipregistry.co/blog/opendns-no-longer-accessible-in-france", kind = "press", retrieved = "2026-12-22", archived = "https://web.archive.org/web/20260723144411/https://ipregistry.co/blog/opendns-no-longer-accessible-in-france/" },
+]
+
+[[withdrawal]]
+operator = "opendns"
+country = "PT"
+effective = "2024-06-28"
+status = "reversed"
+note = "Withdrawn together with France after a Portuguese court order. Cisco announced on 2024-07-23 that the service was reactivated in Portugal, following a decision of the Lisbon Court of Appeal. No later withdrawal has been reported; not measured from Portugal."
+sources = [
+    { url = "https://support.opendns.com/hc/en-us/articles/27951404269204-OpenDNS-Service-Not-Available-To-Users-In-France-and-Portugal", kind = "operator", retrieved = "2026-12-24", archived = "https://web.archive.org/web/20240703050647/https://support.opendns.com/hc/en-us/articles/27951404269204-OpenDNS-Service-Not-Available-To-Users-In-France-and-Portugal" },
+    { url = "https://community.cisco.com/t5/opendns/opendns-services-have-been-restored-in-portugal/td-p/5183970", kind = "operator", retrieved = "2026-12-30", archived = "https://web.archive.org/web/20250309205731/https://community.cisco.com/t5/opendns/opendns-services-have-been-restored-in-portugal/td-p/5183970" },
+    { url = "https://eco.sapo.pt/2024/07/04/__trashed-58/", kind = "press", retrieved = "2026-12-30", archived = "https://web.archive.org/web/20260502045318/https://eco.sapo.pt/2024/07/04/__trashed-58/" },
 ]
 
 [[withdrawal]]
