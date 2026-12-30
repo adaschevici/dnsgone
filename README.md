@@ -103,7 +103,8 @@ How it decides:
 
 1. It reads the resolver list from `/etc/resolv.conf`, or on Linux with
    systemd-resolved from `/run/systemd/resolve/resolv.conf`. No command is
-   run. On Windows, pass the addresses with `--resolver` for now.
+   run. On Windows it asks the system for the DNS servers of every network
+   adapter that is up, the preferred adapter first.
 2. For each configured resolver that is known to have left a country, it
    sends one DNS query for `example.com` over UDP (TCP if the answer is
    truncated), with a 3 second timeout and one retry. A refusal, a server
@@ -165,8 +166,10 @@ Limits:
   products.
 - If your router resolves names itself instead of forwarding, the address
   shown as "its queries reach the internet from" is your own public address.
-- The system resolver list is not read on Windows yet; pass `--resolver`.
-- Not covered: resolvers set per interface or per VPN, and DNS settings
+- On Windows the list holds the servers of all active adapters, so a VPN
+  adapter and the physical one both appear. Which of them Windows asks for
+  a given name can depend on rules this tool does not read.
+- Not covered: resolvers set per domain or per VPN rule, and DNS settings
   inside a browser.
 
 A timeout proves nothing, because a network that blocks outbound DNS looks

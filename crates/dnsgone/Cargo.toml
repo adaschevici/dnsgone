@@ -23,7 +23,7 @@ detect-country = ["dep:ureq", "dep:rustls"]
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
-dnsgone-core = { path = "../dnsgone-core", version = "0.1.0" }
+dnsgone-core = { path = "../dnsgone-core", version = "0.1.1" }
 domain = { version = "0.13.1", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 ignore = "0.4.35"
@@ -44,3 +44,10 @@ tempfile = "3.27.0"
 [target.'cfg(unix)'.dependencies]
 # Only for the O_NONBLOCK and O_NOFOLLOW constants; no unsafe code is used.
 libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+# Reads the DNS servers of the network adapters. Windows offers this only
+# as a system call, which needs unsafe code; it lives in this crate, so
+# that dnsgone itself can keep unsafe forbidden. Without default features
+# it does not touch the registry.
+ipconfig = { version = "0.3.5", default-features = false }

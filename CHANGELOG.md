@@ -6,7 +6,14 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-30
+
 ### Added
+
+- `dnsgone check` reads the resolver list on Windows: the DNS servers of
+  every network adapter that is up, in order of preference. `--resolver`
+  is no longer needed there. The system call is made by the `ipconfig`
+  crate, a new dependency on Windows only.
 
 - `dnsgone check --timeout <seconds>` limits the whole run, 30 seconds by
   default. At the limit nothing more is sent, the report says so

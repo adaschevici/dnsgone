@@ -189,6 +189,16 @@ fn the_system_resolver_list_is_read_without_error() {
     assert!(stdout.contains("resolv.conf"));
 }
 
+/// The one test that makes the real system call on Windows.
+#[cfg(windows)]
+#[test]
+fn the_network_adapters_are_read_without_error_on_windows() {
+    let (code, stdout, stderr) = check(&["--offline"]);
+    assert!([0, 1, 3].contains(&code), "{code} {stderr}");
+    assert!(stdout.starts_with("Verdict: "), "{stdout}");
+    assert!(stdout.contains("the network adapters"), "{stdout}");
+}
+
 #[test]
 fn the_time_limit_must_be_between_1_and_600_seconds() {
     for value in ["0", "601", "-1", "soon", ""] {

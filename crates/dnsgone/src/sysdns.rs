@@ -1,21 +1,25 @@
 //! The resolver addresses this machine is configured to use.
 //!
-//! Only files are read. No command is run and nothing is asked of a system
-//! service, so this needs no privileges and has no side effects.
+//! The list is only read. No command is run and nothing is changed, so
+//! this needs no privileges and has no side effects.
 //!
 //! - Linux, macOS and other Unix systems: `/etc/resolv.conf`. On Linux with
 //!   systemd-resolved that file names the local stub (`127.0.0.53`), so the
 //!   upstream list in `/run/systemd/resolve/resolv.conf` is read instead.
-//! - Windows: not implemented yet; `--resolver` gives the list by hand.
+//! - Windows: there is no file. The DNS servers of every network adapter
+//!   that is up are asked of the system (`GetAdaptersAddresses`, through
+//!   the `ipconfig` crate, which holds the `unsafe` code that call needs),
+//!   in the order of the adapters' route metrics.
+//! - Elsewhere: not implemented; `--resolver` gives the list by hand.
 //!
-//! Known gaps: per-interface and per-domain resolvers (VPNs, macOS scoped
-//! resolvers), and DNS settings inside a browser.
+//! Known gaps: per-domain resolvers (VPN rules, macOS scoped resolvers,
+//! Windows name resolution policy), and DNS settings inside a browser.
 
 use std::net::IpAddr;
 
 use anyhow::Result;
 
-/// Most resolver addresses taken from one file. The C library reads three.
+/// Most resolver addresses taken from one source. The C library reads three.
 pub const MAX_RESOLVERS: usize = 16;
 
 /// Largest resolver file that is read, in bytes.
@@ -27,7 +31,8 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 pub struct SystemResolvers {
     /// Addresses in the order the system tries them.
     pub addresses: Vec<IpAddr>,
-    /// File the list was read from, or `--resolver`.
+    /// Where the list was read from: a file, the network adapters, or
+    /// `--resolver`.
     pub source: String,
 }
 
@@ -92,8 +97,81 @@ pub fn read() -> Result<SystemResolvers> {
     })
 }
 
+/// What is needed from one network adapter to build the resolver list.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterDns {
+    /// The adapter is connected and usable.
+    pub up: bool,
+    /// The loopback adapter.
+    pub loopback: bool,
+    /// Route metric; the system prefers the adapter with the lowest.
+    pub metric: u32,
+    /// DNS servers set on the adapter, in order.
+    pub servers: Vec<IpAddr>,
+}
+
+/// Site-local addresses Windows lists as DNS servers on an adapter that has
+/// IPv6 but was given no IPv6 resolver. They were deprecated in 2004 (RFC
+/// 3879) and nothing answers there.
+#[cfg(any(windows, test))]
+fn is_placeholder(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V6(v6) => matches!(v6.segments(), [0xfec0, 0, 0, 0xffff, 0, 0, 0, 1..=3]),
+        IpAddr::V4(_) => false,
+    }
+}
+
+/// Builds the resolver list from the adapters: adapters that are up, most
+/// preferred first, their servers in order, without duplicates, placeholder
+/// or unspecified addresses, and at most [`MAX_RESOLVERS`] of them.
+///
+/// Adapter data comes from the system, but a VPN client or a DHCP server
+/// decides what is in it, so it is treated like any other input.
+#[cfg(any(windows, test))]
+pub fn from_adapters(mut adapters: Vec<AdapterDns>) -> Vec<IpAddr> {
+    adapters.retain(|adapter| adapter.up && !adapter.loopback);
+    // Stable, so adapters with the same metric keep the system's order.
+    adapters.sort_by_key(|adapter| adapter.metric);
+    let mut addresses = Vec::new();
+    for addr in adapters.iter().flat_map(|adapter| adapter.servers.iter()) {
+        if addr.is_unspecified() || is_placeholder(*addr) || addresses.contains(addr) {
+            continue;
+        }
+        addresses.push(*addr);
+        if addresses.len() >= MAX_RESOLVERS {
+            break;
+        }
+    }
+    addresses
+}
+
 /// Reads the system resolver list.
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn read() -> Result<SystemResolvers> {
+    use ipconfig::{IfType, OperStatus};
+
+    let adapters = ipconfig::get_adapters()
+        .map_err(|err| anyhow::anyhow!("cannot read the network adapters: {err}"))?;
+    let adapters = adapters
+        .iter()
+        .map(|adapter| AdapterDns {
+            up: adapter.oper_status() == OperStatus::IfOperStatusUp,
+            loopback: adapter.if_type() == IfType::SoftwareLoopback,
+            // A resolver is reached over IPv4 or IPv6; the better of the
+            // two metrics says how much the system prefers the adapter.
+            metric: adapter.ipv4_metric().min(adapter.ipv6_metric()),
+            servers: adapter.dns_servers().to_vec(),
+        })
+        .collect();
+    Ok(SystemResolvers {
+        addresses: from_adapters(adapters),
+        source: "the network adapters".to_owned(),
+    })
+}
+
+/// Reads the system resolver list.
+#[cfg(not(any(unix, windows)))]
 pub fn read() -> Result<SystemResolvers> {
     anyhow::bail!(
         "reading the system resolver list is not supported on this platform yet; \
@@ -173,9 +251,112 @@ mod tests {
         assert_eq!(parse_resolv_conf(&text).len(), MAX_RESOLVERS);
     }
 
+    fn adapter(up: bool, metric: u32, servers: &[&str]) -> AdapterDns {
+        AdapterDns {
+            up,
+            loopback: false,
+            metric,
+            servers: ips(servers),
+        }
+    }
+
+    #[test]
+    fn adapters_are_read_in_order_of_preference() {
+        let list = from_adapters(vec![
+            adapter(true, 50, &["192.168.1.1", "1.1.1.1"]),
+            adapter(true, 5, &["10.2.0.1"]),
+            adapter(true, 50, &["9.9.9.9"]),
+        ]);
+        // The VPN adapter with the lowest metric first; equal metrics keep
+        // the order the system gave.
+        assert_eq!(
+            list,
+            ips(&["10.2.0.1", "192.168.1.1", "1.1.1.1", "9.9.9.9"])
+        );
+    }
+
+    #[test]
+    fn adapters_that_are_down_or_loopback_do_not_count() {
+        let mut loopback = adapter(true, 1, &["127.0.0.1"]);
+        loopback.loopback = true;
+        let list = from_adapters(vec![
+            adapter(false, 1, &["208.67.222.222"]),
+            loopback,
+            adapter(true, 25, &["192.168.1.1"]),
+        ]);
+        assert_eq!(list, ips(&["192.168.1.1"]));
+        assert!(from_adapters(vec![]).is_empty());
+        assert!(from_adapters(vec![adapter(false, 1, &["1.1.1.1"])]).is_empty());
+    }
+
+    #[test]
+    fn placeholders_duplicates_and_empty_addresses_are_skipped() {
+        let list = from_adapters(vec![
+            adapter(
+                true,
+                10,
+                &[
+                    "fec0:0:0:ffff::1",
+                    "fec0:0:0:ffff::2",
+                    "fec0:0:0:ffff::3",
+                    "0.0.0.0",
+                    "::",
+                    "1.1.1.1",
+                ],
+            ),
+            adapter(true, 20, &["1.1.1.1", "2606:4700:4700::1111"]),
+        ]);
+        assert_eq!(list, ips(&["1.1.1.1", "2606:4700:4700::1111"]));
+        // Only those three addresses are placeholders.
+        assert_eq!(
+            from_adapters(vec![adapter(true, 1, &["fec0:0:0:ffff::4", "fec0::1"])]),
+            ips(&["fec0:0:0:ffff::4", "fec0::1"])
+        );
+    }
+
+    #[test]
+    fn the_number_of_adapter_addresses_is_capped() {
+        let adapters = (0..40u8)
+            .map(|i| AdapterDns {
+                up: true,
+                loopback: false,
+                metric: u32::from(i),
+                servers: (0..10u8).map(|j| IpAddr::from([10, 0, i, j])).collect(),
+            })
+            .collect();
+        assert_eq!(from_adapters(adapters).len(), MAX_RESOLVERS);
+    }
+
     use proptest::prelude::*;
 
     proptest! {
+        /// Whatever the adapters hold, the list is bounded, has no
+        /// duplicates and no address that cannot be a resolver.
+        #[test]
+        fn any_adapters_give_a_bounded_clean_list(
+            raw in proptest::collection::vec(
+                (
+                    any::<bool>(),
+                    any::<bool>(),
+                    any::<u32>(),
+                    proptest::collection::vec(any::<IpAddr>(), 0..12),
+                ),
+                0..12,
+            ),
+        ) {
+            let adapters = raw
+                .into_iter()
+                .map(|(up, loopback, metric, servers)| AdapterDns { up, loopback, metric, servers })
+                .collect();
+            let list = from_adapters(adapters);
+            prop_assert!(list.len() <= MAX_RESOLVERS);
+            for (index, addr) in list.iter().enumerate() {
+                prop_assert!(!addr.is_unspecified());
+                prop_assert!(!is_placeholder(*addr));
+                prop_assert!(!list[..index].contains(addr));
+            }
+        }
+
         /// Any text gives a bounded list of distinct addresses.
         #[test]
         fn any_text_gives_a_bounded_list(text in "(?s).{0,400}") {
