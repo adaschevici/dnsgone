@@ -14,6 +14,12 @@ All notable changes to this project are recorded here. The format follows
   `not_sent`), and the verdict is never an all-clear. Before, a network
   that dropped every query could keep a run going for a few minutes.
 
+### Changed
+
+- The crates.io workflow uses Trusted Publishing: a token that crates.io
+  issues to the workflow run and revokes when it ends. No stored token is
+  left.
+
 ## [0.1.0] - 2026-12-29
 
 First release.

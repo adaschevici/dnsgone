@@ -25,10 +25,16 @@ jobs:
     # Pre-releases stay on GitHub only.
     if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-24.04
-    # The token lives in this environment, not in the repository secrets, so
-    # no other workflow or job can read it. Add yourself as a required
-    # reviewer in the environment settings for one more confirmation.
+    # crates.io is told to trust this workflow in this environment and
+    # nothing else, so no other workflow or job can publish. Add yourself as
+    # a required reviewer in the environment settings for one more
+    # confirmation.
     environment: crates-io
+    permissions:
+      contents: read
+      # Lets the job prove to crates.io which repository, workflow and
+      # environment it is (Trusted Publishing). No stored token exists.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,11 +53,16 @@ jobs:
       - run: rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal
       # Packages and builds both crates without uploading anything.
       - run: cargo "+$RELEASE_TOOLCHAIN" package --workspace --locked
+      # Exchanges the job's identity for a short-lived crates.io token, which
+      # the action revokes when the job ends. Asked for only after the
+      # packages have been built and checked.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
       # The library first: the binary depends on it. Each step is skipped if
       # that version is already on crates.io, so a failed run can be re-run.
       - name: Publish dnsgone-core
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           if curl -fsS -o /dev/null -A "dnsgone-release-workflow" "https://crates.io/api/v1/crates/dnsgone-core/${VERSION}"; then
             echo "dnsgone-core ${VERSION} is already published"
@@ -60,7 +71,7 @@ jobs:
           fi
       - name: Publish dnsgone
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           if curl -fsS -o /dev/null -A "dnsgone-release-workflow" "https://crates.io/api/v1/crates/dnsgone/${VERSION}"; then
             echo "dnsgone ${VERSION} is already published"
