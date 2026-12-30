@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dnsgone</title>
+<meta name="claude:search" content="Documentation site for dnsgone, a read-only Rust command-line tool that checks whether a public DNS resolver such as Cloudflare 1.1.1.1, Quad9 or OpenDNS has been withdrawn from your country. One page with install steps, command reference, the current withdrawal list, JSON output and an FAQ.">
+<meta name="description" content="dnsgone is a read-only command-line tool that tells you whether a public DNS resolver you rely on has been withdrawn from your country.">
+<meta name="referrer" content="no-referrer">
+<!-- This page is self-contained: no scripts, no web fonts, no third-party requests. Keep it that way. -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b1524'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23f97316' stroke-width='3' stroke-dasharray='38 13'/%3E%3Ccircle cx='16' cy='16' r='2.5' fill='%2314b8a6'/%3E%3C/svg%3E">
+<style>
+/* Layout idea: fixed contents rail on the left, one reading column of about 70ch on the right; terminal blocks are the only dark surfaces in light mode. */
+:root {
+  /* Brand colours. These follow logo concept 03 (radar and terminal).
+     Concept 01: #E05A2B / #38BDF8.  Concept 02: #2563EB / #10B981.  Concept 04: #F59E0B / #0284C7. */
+  --brand: #f97316;
+  --brand-2: #14b8a6;
+
+  --bg: #f6f8fb;
+  --surface: #ffffff;
+  --ink: #0e1a2b;
+  --muted: #536179;
+  --line: #d9e0ea;
+  --accent-ink: #b84a07;      /* brand darkened for text on light backgrounds */
+  --ok-ink: #0b7a6e;
+  --warn-bg: #fff3e6;
+  --term-bg: #0b1524;
+  --term-ink: #d7e0ee;
+  --term-dim: #8494ad;
+
+  --font-body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0b1524; --surface: #111e31; --ink: #e6ecf5; --muted: #94a3bb; --line: #22324a;
+    --accent-ink: #fb923c; --ok-ink: #2dd4bf; --warn-bg: #2a1c10;
+    --term-bg: #060d18; --term-ink: #d7e0ee; --term-dim: #7d8da6;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0b1524; --surface: #111e31; --ink: #e6ecf5; --muted: #94a3bb; --line: #22324a;
+  --accent-ink: #fb923c; --ok-ink: #2dd4bf; --warn-bg: #2a1c10;
+  --term-bg: #060d18; --term-ink: #d7e0ee; --term-dim: #7d8da6;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 1.5rem; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.6 var(--font-body);
+  -webkit-text-size-adjust: 100%;
+}
+a { color: var(--accent-ink); text-underline-offset: 0.18em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 3px; }
+
+.shell {
+  display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 3rem;
+  max-width: 68rem; margin: 0 auto; padding: 2rem 1.5rem 4rem;
+}
+.rail { position: sticky; top: 2rem; align-self: start; display: flex; flex-direction: column; gap: 1.75rem; }
+.brand { display: flex; align-items: center; gap: 0.65rem; color: var(--ink); text-decoration: none; }
+.brand svg, .brand img { width: 40px; height: 40px; flex: none; }
+.brand b { font: 700 1.5rem/1 var(--font-mono); letter-spacing: -0.03em; display: block; }
+.brand small { display: block; font-size: 0.68rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); margin-top: 0.3rem; }
+.toc { display: flex; flex-direction: column; gap: 0.1rem; border-left: 1px solid var(--line); }
+.toc a {
+  color: var(--muted); text-decoration: none; padding: 0.28rem 0.9rem; margin-left: -1px;
+  border-left: 2px solid transparent; font-size: 0.93rem;
+}
+.toc a:hover { color: var(--ink); border-left-color: var(--brand); }
+.rail .meta { font-size: 0.82rem; color: var(--muted); display: flex; flex-direction: column; gap: 0.3rem; }
+
+main { display: flex; flex-direction: column; gap: 3.25rem; min-width: 0; }
+section { display: flex; flex-direction: column; gap: 1rem; min-width: 0; }
+section > * { margin: 0; }
+h1, h2, h3 { text-wrap: balance; line-height: 1.2; margin: 0; }
+h1 { font-size: clamp(1.9rem, 4.2vw, 2.7rem); letter-spacing: -0.025em; max-width: 20ch; }
+h2 { font-size: 1.45rem; letter-spacing: -0.015em; padding-top: 0.25rem; }
+h3 { font-size: 1.05rem; margin-top: 0.5rem; }
+p, li { max-width: 70ch; }
+ul, ol { padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.35rem; }
+.lede { font-size: 1.15rem; color: var(--muted); max-width: 58ch; }
+code, pre, kbd { font-family: var(--font-mono); font-size: 0.88em; }
+:not(pre) > code { background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 0.08em 0.35em; white-space: nowrap; }
+
+pre {
+  background: var(--term-bg); color: var(--term-ink);
+  border-radius: 8px; padding: 1rem 1.1rem; overflow-x: auto;
+  font-size: 0.84rem; line-height: 1.55; tab-size: 2; max-width: 100%;
+}
+pre .p { color: var(--brand); user-select: none; }       /* prompt */
+pre .d { color: var(--term-dim); }                        /* dimmed detail */
+pre .w { color: #fdba74; }                                /* pending */
+pre .g { color: #5eead4; }                                /* headings */
+
+.notice {
+  background: var(--warn-bg); border-left: 4px solid var(--brand);
+  border-radius: 0 8px 8px 0; padding: 0.85rem 1.1rem; max-width: 70ch;
+}
+.notice strong { font-variant-numeric: tabular-nums; }
+
+.tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+th, td { text-align: left; padding: 0.6rem 0.85rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+th { font-size: 0.74rem; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); font-weight: 600; white-space: nowrap; }
+td.num { font-family: var(--font-mono); font-size: 0.86rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pill { display: inline-block; font-size: 0.74rem; font-weight: 600; padding: 0.08rem 0.5rem; border-radius: 99px; border: 1px solid currentColor; white-space: nowrap; }
+.pill.pending { color: var(--accent-ink); }
+.pill.effect { color: var(--ink); }
+.pill.done { color: var(--ok-ink); }
+.pill.soon { color: var(--muted); border-style: dashed; }
+
+.cmds { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0.9rem; }
+.cmd { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 0.95rem 1rem; display: flex; flex-direction: column; gap: 0.45rem; }
+.cmd header { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }
+.cmd header code { font-size: 1rem; font-weight: 700; border: 0; background: none; padding: 0; }
+.cmd p { font-size: 0.92rem; color: var(--muted); }
+
+dl { margin: 0; display: flex; flex-direction: column; gap: 1.1rem; max-width: 70ch; }
+dt { font-weight: 650; }
+dd { margin: 0.25rem 0 0; color: var(--muted); }
+
+footer { border-top: 1px solid var(--line); padding-top: 1.25rem; color: var(--muted); font-size: 0.88rem; }
+
+@media (max-width: 820px) {
+  .shell { grid-template-columns: minmax(0, 1fr); gap: 1.75rem; padding: 1.25rem 1rem 3rem; }
+  .rail { position: static; gap: 1rem; }
+  .toc { flex-direction: row; flex-wrap: wrap; border-left: 0; gap: 0.25rem 0.9rem; }
+  .toc a { padding: 0.15rem 0; border-left: 0; margin: 0; text-decoration: underline; text-decoration-color: var(--line); }
+  .rail .meta { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="shell">
+
+  <aside class="rail">
+    <a class="brand" href="#top" aria-label="dnsgone, top of page">
+      <!-- PLACEHOLDER MARK. Replace this <svg> with the chosen logo, e.g. <img src="logo.svg" alt="" width="40" height="40">, and update the favicon in <head>. -->
+      <svg viewBox="0 0 40 40" aria-hidden="true">
+        <circle cx="20" cy="20" r="14" fill="none" stroke="var(--brand)" stroke-width="4" stroke-dasharray="66 22" stroke-linecap="round" transform="rotate(-50 20 20)"/>
+        <circle cx="20" cy="20" r="4.5" fill="var(--brand-2)"/>
+      </svg>
+      <span><b>dnsgone</b><small>Withdrawn resolver check</small></span>
+    </a>
+    <nav class="toc" aria-label="On this page">
+      <a href="#why">Why this exists</a>
+      <a href="#install">Install</a>
+      <a href="#commands">Commands</a>
+      <a href="#check">dnsgone check</a>
+      <a href="#scan">dnsgone scan</a>
+      <a href="#list">dnsgone list</a>
+      <a href="#json">JSON and scripts</a>
+      <a href="#now">Withdrawn right now</a>
+      <a href="#promises">What it never does</a>
+      <a href="#dataset">The dataset</a>
+      <a href="#faq">Questions</a>
+    </nav>
+    <div class="meta">
+      <span>Version 0.1.0</span>
+      <span>Dataset reviewed 2026-12-29</span>
+      <a href="https://github.com/adaschevici/dnsgone">Source on GitHub</a>
+    </div>
+  </aside>
+
+  <main id="top">
+
+    <section>
+      <h1>Your DNS resolver may have left the country.</h1>
+      <p class="lede">dnsgone is a small, read-only command-line tool that tells you whether a public DNS resolver you rely on has been withdrawn from your country, and from what date.</p>
+      <p class="notice"><strong>9 January 2027:</strong> Cloudflare 1.1.1.1 stops answering clients in Belgium. The date was first announced as 2 January and then moved. Cisco OpenDNS left Belgium on 17 December 2026, and Quad9 left France on 24 November 2026.</p>
+<pre><span class="p">$ </span>dnsgone list --country BE
+<span class="d">dnsgone dataset reviewed 2026-12-18, evaluated for 2026-12-18</span>
+
+<span class="g">Resolvers withdrawn from BE</span>
+  BE  2027-01-09  Cloudflare 1.1.1.1  <span class="w">starts in 22 days</span>
+<span class="d">      Announced 2026-12-10 for 2027-01-02, then moved to 2027-01-09.
+      Applies to clients geolocated in Belgium, including mis-geolocated
+      addresses nearby. ...
+      source (operator, read 2026-12-18): https://blog.cloudflare.com/1111-withdrawal-from-belgium/
+      source (press, read 2026-12-17): https://www.bleepingcomputer.com/news/...</span>
+  BE  2026-12-17  Cisco OpenDNS  in effect
+<span class="d">      Second exit. OpenDNS was already unavailable in Belgium from
+      2025-04-11 and returned after the order was suspended.
+      source (press, read 2026-12-17): https://www.ghacks.net/2026/12/14/...
+      source (press, read 2026-12-18): https://circleid.com/posts/...</span>
+
+<span class="g">Resolvers shut down everywhere</span>
+  2026-11-02  Mullvad public encrypted DNS
+  2025-10-21  DNS0.EU
+<span class="d">  ...</span></pre>
+      <p><small>Real output, shortened here. Long notes and source links are printed in full by the tool. Each source is labelled as coming from the operator or the press, with the day it was read.</small></p>
+    </section>
+
+    <section id="why">
+      <h2>Why this exists</h2>
+      <p>Several public DNS resolvers have stopped answering clients in whole countries after court orders. Others have shut down altogether. The operators announce it on a blog, and then one morning the lookups stop.</p>
+      <p>The address <code>1.1.1.1</code> or <code>9.9.9.9</code> is typed into routers, Dockerfiles, Terraform modules, DHCP settings and firmware all over the place. When the resolver goes, those things fail with a timeout or a refusal that looks exactly like a broken network. Nothing tells you the resolver was withdrawn on purpose.</p>
+      <p>dnsgone keeps a dated list of those withdrawals, each with a public source, and finds the places in your files that still point at them.</p>
+    </section>
+
+    <section id="install">
+      <h2>Install</h2>
+      <p>With a Rust toolchain (1.97 or newer):</p>
+<pre><span class="p">$ </span>cargo install --locked dnsgone
+<span class="p">$ </span>dnsgone --version
+dnsgone 0.1.0</pre>
+      <p>Or download a binary for Linux, macOS or Windows from the <a href="https://github.com/adaschevici/dnsgone/releases">releases page</a>. Each release carries a <code>SHA256SUMS</code> file and a build provenance attestation; <a href="https://github.com/adaschevici/dnsgone/blob/main/SECURITY.md">SECURITY.md</a> explains how to check both. The binaries are not signed with an Apple or Microsoft certificate, so macOS Gatekeeper and Windows SmartScreen will warn on first run.</p>
+      <p>Building from source with <code>cargo install</code> needs a C compiler, because the TLS library used by <code>--detect-country</code> contains C and assembly code. To build without it, and without any HTTPS or TLS code at all:</p>
+<pre><span class="p">$ </span>cargo install --locked --no-default-features dnsgone</pre>
+      <p>Everything except <code>--detect-country</code> works the same in that build.</p>
+      <p>dnsgone runs on Linux, macOS and Windows. It needs no administrator rights to install or run.</p>
+    </section>
+
+    <section id="commands">
+      <h2>Commands</h2>
+      <div class="cmds">
+        <div class="cmd">
+          <header><code>list</code><span class="pill done">Available</span></header>
+          <p>Print the built-in list of withdrawals and shut-downs. Uses no network.</p>
+        </div>
+        <div class="cmd">
+          <header><code>scan</code><span class="pill done">Available</span></header>
+          <p>Find hardcoded resolver addresses and hostnames in your files and repositories, locally or in CI. Uses no network.</p>
+        </div>
+        <div class="cmd">
+          <header><code>check</code><span class="pill done">Available</span></header>
+          <p>Answer one question for this machine: am I affected? Sees through a home router. Sends a few fixed DNS queries and says so first.</p>
+        </div>
+      </div>
+      <p>Every command writes data to stdout and diagnostics to stderr.</p>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>Exit code</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td class="num">0</td><td>Success, nothing found, or not affected.</td></tr>
+            <tr><td class="num">1</td><td><code>scan</code> found something, or <code>check</code> says you are affected now.</td></tr>
+            <tr><td class="num">2</td><td>Usage error or internal error. The reason is on stderr.</td></tr>
+            <tr><td class="num">3</td><td><code>scan</code> found nothing but could not look at everything, or <code>check</code> was inconclusive.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="check">
+      <h2><code>dnsgone check</code></h2>
+      <p>Tells you whether the resolvers this machine is set to use have left your country, or are about to. It can see which resolver a home router forwards to, and can look up your country if you ask it to.</p>
+<pre><span class="p">$ </span>dnsgone check --country BE        <span class="d"># this machine, in Belgium</span>
+<span class="p">$ </span>dnsgone check --detect-country    <span class="d"># ask Cloudflare which country I am in</span>
+<span class="p">$ </span>dnsgone check                     <span class="d"># no country: only a probe can tell</span>
+<span class="p">$ </span>dnsgone check --offline --country BE          <span class="d"># send nothing</span>
+<span class="p">$ </span>dnsgone check --resolver 1.1.1.1 --country BE <span class="d"># what my router uses</span>
+<span class="p">$ </span>dnsgone check --json</pre>
+<pre><span class="w">Verdict: AFFECTED FROM 2027-01-09 (in 14 days)</span>
+
+Country: BE (from --country)
+Resolvers this machine is set to use (from /etc/resolv.conf):
+  1.1.1.1  Cloudflare 1.1.1.1
+<span class="d">      stops serving BE on 2027-01-09, in 14 days
+      probe: serving (NOERROR over udp)</span>
+
+Replace the resolver before that date. `dnsgone list` shows which resolvers
+have left which country.</pre>
+      <p>Behind a home router the resolver list usually holds only the router. Then <code>check</code> asks the router what it forwards to:</p>
+<pre><span class="w">Verdict: AFFECTED FROM 2027-01-09 (in 11 days)</span>
+
+Country: BE (from --country)
+Resolvers this machine is set to use (from /etc/resolv.conf):
+  192.168.1.1  local resolver, forwards to Cloudflare 1.1.1.1
+<span class="d">      stops serving BE on 2027-01-09, in 11 days
+      probe: serving (NOERROR over udp)
+      its queries reach the internet from 162.158.201.33</span></pre>
+      <p><small>Both examples are illustrative. Your addresses, dates and verdict will differ.</small></p>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>Verdict</th><th>Meaning</th><th>Exit code</th></tr></thead>
+          <tbody>
+            <tr><td>Affected now</td><td>A configured resolver does not serve you today.</td><td class="num">1</td></tr>
+            <tr><td>Affected from DATE</td><td>A configured resolver leaves your country on that day.</td><td class="num">0</td></tr>
+            <tr><td>At risk</td><td>Listed as withdrawn from your country, yet it still answers here.</td><td class="num">0</td></tr>
+            <tr><td>Not affected</td><td>No configured resolver is known to be withdrawn here.</td><td class="num">0</td></tr>
+            <tr><td>Inconclusive</td><td>Part of the picture is missing, so there is no all-clear.</td><td class="num">3</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3>How it decides</h3>
+      <ol>
+        <li>It reads the resolver list from <code>/etc/resolv.conf</code>, or on Linux with systemd-resolved from <code>/run/systemd/resolve/resolv.conf</code>. No command is run. On Windows, pass the addresses with <code>--resolver</code> for now.</li>
+        <li>For each configured resolver that is known to have left a country, it sends one DNS query for <code>example.com</code> over UDP (TCP if the answer is truncated), with a 3 second timeout and one retry. A refusal, a server failure or an Extended DNS Error 15 to 18 counts as not serving.</li>
+        <li>For a local resolver such as a router (at most two), it first asks for <code>example.com</code>. If that fails with a refusal or a server failure, the verdict is Affected now: names do not resolve on this network, whatever the cause. If it works, three more questions go to the router, each a TXT lookup of a fixed name:
+          <ul>
+            <li><code>whoami.ds.akahelp.net</code>, a name run by Akamai whose answer is the address the question arrived from. That is the public resolver behind the router. It is compared with the address blocks Cloudflare publishes for its resolver.</li>
+            <li><code>proto.on.quad9.net</code>, which only Quad9 answers.</li>
+            <li><code>debug.opendns.com</code>, which only OpenDNS answers.</li>
+          </ul>
+          The answers are used to pick the operator and are not kept or printed, apart from the resolver address shown above.</li>
+        <li>It combines all of this with the dataset and the date. The worst resolver decides.</li>
+      </ol>
+      <h3>Your country</h3>
+      <ul>
+        <li><code>--country CC</code> is the reliable way to give it.</li>
+        <li><code>--detect-country</code> makes one HTTPS request to <code>https://1.1.1.1/cdn-cgi/trace</code>, and to <code>https://www.cloudflare.com/cdn-cgi/trace</code> if the first fails, and reads the country Cloudflare places your public address in. The certificate is always verified, redirects are not followed, no proxy from the environment is used, and nothing but a <code>dnsgone/VERSION</code> user agent is sent. A VPN changes the answer. Cloudflare sees your public address, as any website you visit does.</li>
+        <li>Without either, the dataset is not applied and only a probe counts.</li>
+      </ul>
+      <h3>Limits</h3>
+      <ul>
+        <li>A router is only an all-clear when every question got a clear answer and none matched. Anything unclear stays Inconclusive. You can always look up the upstream on your router and pass it with <code>--resolver</code>.</li>
+        <li>A router with two upstream resolvers may show only the one it used during the check.</li>
+        <li>Cloudflare is recognised by address blocks that cover all of Cloudflare, so <q>forwards to Cloudflare 1.1.1.1</q> also matches Cloudflare's paid DNS products.</li>
+        <li>If your router resolves names itself instead of forwarding, the address shown as <q>its queries reach the internet from</q> is your own public address.</li>
+        <li>The system resolver list is not read on Windows yet; pass <code>--resolver</code>.</li>
+        <li>Not covered: resolvers set per interface or per VPN, and DNS settings inside a browser.</li>
+        <li>Ordinary DNS is not authenticated. Someone who can forge answers on the path between your router and the internet can also forge the answers <code>check</code> relies on, in either direction. Such a person already controls every name your machine looks up.</li>
+        <li>Coming in 0.1.1: a run takes 30 seconds at most, and <code>--timeout &lt;seconds&gt;</code> changes that, from 1 to 600. When the limit is reached, nothing more is sent, the report says so, and the verdict is never Not affected.</li>
+      </ul>
+      <p>A timeout proves nothing, because a network that blocks outbound DNS looks the same, so it never turns into not serving.</p>
+      <p>Privacy: a probed resolver sees your public IP address and a query for a fixed name, exactly as it does for every lookup your machine already sends it. Akamai's name servers see a query from your resolver, not from you.</p>
+    </section>
+
+    <section id="scan">
+      <h2><code>dnsgone scan</code></h2>
+      <p>Finds hardcoded resolvers in files and directories and tells you which of them stop working, where and when.</p>
+<pre><span class="p">$ </span>dnsgone scan                      <span class="d"># the current directory</span>
+<span class="p">$ </span>dnsgone scan /etc ~/infra         <span class="d"># several files or directories</span>
+<span class="p">$ </span>dnsgone scan --country BE         <span class="d"># only what stops working in Belgium</span>
+<span class="p">$ </span>dnsgone scan --json               <span class="d"># machine-readable</span>
+<span class="p">$ </span>dnsgone scan --strict ./vendor    <span class="d"># a tree you do not control</span>
+<span class="p">$ </span>dnsgone scan --no-excerpt         <span class="d"># do not print the matching lines</span></pre>
+<pre>./etc/resolv.conf:1:12: setting: 1.1.1.1 (Cloudflare 1.1.1.1)
+<span class="d">    nameserver 1.1.1.1</span>
+./k8s/pod.yaml:4:9: setting: 208.67.222.222 (Cisco OpenDNS)
+<span class="d">    - 208.67.222.222</span>
+
+Found 2 settings and 0 mentions in 2 of 3 files.
+
+<span class="g">Cloudflare 1.1.1.1 (1 finding)</span>
+    BE from 2027-01-09: <span class="w">stops in 22 days</span></pre>
+      <p>Addresses are compared as addresses, not as text: <code>1.1.1.10</code> is not <code>1.1.1.1</code>, and every spelling of <code>2606:4700:4700::1111</code> is found. DoH and DoT hostnames such as <code>cloudflare-dns.com</code> are found too. The old spellings that C resolvers still accept (<code>1.1</code>, <code>0x01010101</code>, <code>1.1.1.01</code>, <code>16843009</code>) are found when they sit in a resolver setting. Elsewhere they are too likely to be a version or a count, so they are not reported.</p>
+      <h3>Settings and mentions</h3>
+      <p>Each finding is a <strong>setting</strong> or a <strong>mention</strong>. A setting is a line that configures or queries a DNS server: <code>nameserver 1.1.1.1</code>, a <code>dns:</code> list in YAML, <code>"dns": [...]</code> in JSON, <code>--dns=1.1.1.1</code>, <code>dig @1.1.1.1</code>, a <code>/dns-query</code> URL. Everything else is a mention, and so is anything in a comment or in documentation. This is a heuristic over lines, not a parser for each format, so read the findings before acting on them.</p>
+      <h3>What it reads and skips</h3>
+      <ul>
+        <li>It reads regular text files up to 5 MiB, in UTF-8 or in UTF-16 with a byte-order mark, in directories up to 64 levels deep.</li>
+        <li>It honours <code>.gitignore</code>, <code>.ignore</code> and a <code>.dnsgoneignore</code> file with the same syntax. <code>--no-ignore</code> turns that off. Ignore files over 64 KiB are refused.</li>
+        <li>It always skips <code>.git</code> and does not follow symlinks inside a directory.</li>
+        <li>It cannot see settings that live outside files, such as a router's DHCP options or a cloud console.</li>
+      </ul>
+      <p>Each finding shows a short window of its line: up to 48 characters before the match and 12 after. Lines in config files can hold credentials, so if the output goes to a shared log, use <code>--no-excerpt</code>.</p>
+      <p>If <code>scan</code> could not look at everything (a file it may not read, a directory past the depth limit, an oversized ignore file) and found nothing, it says <code>INCOMPLETE</code> and exits with <code>3</code> instead of reporting an all-clear.</p>
+      <h3>Trees you do not control</h3>
+      <p><code>scan</code> is a lint for your own files. By default it trusts the tree: an ignore file, a comment marker, a <code>.txt</code> extension or a NUL byte can hide a resolver or turn a setting into a mention. <code>--strict</code> removes that trust: ignore files are not honoured, files with NUL bytes are scanned, any mention fails, and a file over the size limit makes the scan incomplete.</p>
+      <p>Even then it is a text search. It does not find an address that is assembled at run time, encoded, or split across lines, so it is not a control against someone who is trying to hide one.</p>
+      <h3>In CI</h3>
+      <p>The exit code does the work. A run exits with <code>1</code> when it finds something, so the job fails.</p>
+<pre><span class="p">$ </span>dnsgone scan --country BE         <span class="d"># exit 1 if a setting is found</span>
+<span class="p">$ </span>dnsgone scan --fail-on mention    <span class="d"># stricter: any occurrence</span>
+<span class="p">$ </span>dnsgone scan --fail-on never      <span class="d"># report only</span>
+<span class="p">$ </span>dnsgone scan --strict             <span class="d"># any occurrence, and trust nothing in the tree</span></pre>
+      <p>The exit code is decided before the report is printed, so <code>dnsgone scan | head</code> still fails when there are findings.</p>
+    </section>
+
+    <section id="list">
+      <h2><code>dnsgone list</code></h2>
+      <p>Prints three things: resolvers withdrawn from a country, resolvers shut down everywhere, and every address and hostname dnsgone recognises for each operator.</p>
+<pre><span class="p">$ </span>dnsgone list                      <span class="d"># everything known</span>
+<span class="p">$ </span>dnsgone list --country BE         <span class="d"># one country</span>
+<span class="p">$ </span>dnsgone list --as-of 2027-01-09   <span class="d"># as if it were that day</span>
+<span class="p">$ </span>dnsgone list --json               <span class="d"># machine-readable</span></pre>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>Option</th><th>What it does</th></tr></thead>
+          <tbody>
+            <tr><td class="num">--country &lt;CC&gt;</td><td>Only show withdrawals for one country. Takes a two-letter ISO 3166-1 code such as <code>BE</code> or <code>fr</code>. Shut-downs are always shown, because they apply everywhere.</td></tr>
+            <tr><td class="num">--as-of &lt;DATE&gt;</td><td>Evaluate as if today were this date, written <code>YYYY-MM-DD</code>. The default is today in UTC. Use it to see what will be in effect on a future day.</td></tr>
+            <tr><td class="num">--json</td><td>Print JSON instead of text.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Each withdrawal is shown as <em>in effect</em> or as <em>starts in N days</em>, measured from the evaluation date. The first line of the output states which dataset review and which date were used.</p>
+    </section>
+
+    <section id="json">
+      <h2>JSON and scripts</h2>
+      <p><code>--json</code> prints one object. The <code>format</code> field is the output version and will change if the shape does.</p>
+<pre>{
+  "format": 1,
+  "dataset_updated": "2026-12-18",
+  "as_of": "2026-12-18",
+  "country": "BE",
+  "withdrawals": [
+    {
+      "country": "BE",
+      "operator": "cloudflare",
+      "operator_name": "Cloudflare 1.1.1.1",
+      "effective": "2027-01-09",
+      "status": "announced",
+      "phase": { "state": "pending", "days_left": 22 },
+      "note": "Announced 2026-12-10. ...",
+      "sources": [
+        { "url": "https://...", "kind": "operator", "retrieved": "2026-12-18" },
+        { "url": "https://...", "kind": "press", "retrieved": "2026-12-17" }
+      ]
+    }
+  ],
+  "discontinued": [ <span class="d">/* operator, operator_name, discontinued_on, note, sources */</span> ],
+  "operators":    [ <span class="d">/* operator, operator_name, status, addresses, hostnames */</span> ]
+}</pre>
+      <p><code>phase.state</code> is <code>pending</code> (with <code>days_left</code>) or <code>in_effect</code>. Each source has a <code>kind</code> of <code>operator</code> or <code>press</code> and the date it was retrieved. For example, to print what is already in effect in Belgium:</p>
+<pre><span class="p">$ </span>dnsgone list --country BE --json \
+    | jq -r '.withdrawals[] | select(.phase.state == "in_effect")
+             | "\(.operator_name) since \(.effective)"'
+Cisco OpenDNS since 2026-12-17</pre>
+    </section>
+
+    <section id="now">
+      <h2>Withdrawn right now</h2>
+      <p>This is the dataset as reviewed on 2026-12-29. The tool is the source of truth; this table is a copy for convenience.</p>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>Where</th><th>From</th><th>Resolver</th><th>State</th><th>Source</th></tr></thead>
+          <tbody>
+            <tr><td>Belgium</td><td class="num">2027-01-09</td><td>Cloudflare 1.1.1.1</td><td><span class="pill pending">Announced</span></td><td><a href="https://blog.cloudflare.com/1111-withdrawal-from-belgium/" rel="noopener noreferrer">Cloudflare</a></td></tr>
+            <tr><td>Belgium</td><td class="num">2026-12-17</td><td>Cisco OpenDNS</td><td><span class="pill effect">In effect</span></td><td><a href="https://www.ghacks.net/2026/12/14/cisco-will-switch-off-opendns-in-belgium-on-december-17-after-cloudflares-1-1-1-1-exit/" rel="noopener noreferrer">gHacks</a></td></tr>
+            <tr><td>France</td><td class="num">2026-11-24</td><td>Quad9</td><td><span class="pill effect">In effect</span></td><td><a href="https://quad9.net/news/blog/quad9-service-deactivation-in-france/" rel="noopener noreferrer">Quad9</a></td></tr>
+            <tr><td>France</td><td class="num">2024-06-28</td><td>Cisco OpenDNS</td><td><span class="pill effect">In effect</span></td><td><a href="https://www.techtimes.com/articles/331478/20261125/quad9-quits-france-after-court-penalty-hard-wired-routers-now-get-refusals-not-websites.htm" rel="noopener noreferrer">Tech Times</a></td></tr>
+            <tr><td>Everywhere</td><td class="num">2026-11-02</td><td>Mullvad public encrypted DNS</td><td><span class="pill effect">Shut down</span></td><td><a href="https://mullvad.net/en/blog/2026/9/3/shutting-down-our-public-encrypted-dns-servers-and-sponsoring-quad9-instead" rel="noopener noreferrer">Mullvad</a></td></tr>
+            <tr><td>Everywhere</td><td class="num">2025-10-21</td><td>DNS0.EU</td><td><span class="pill effect">Shut down</span></td><td><a href="https://www.techzine.eu/news/privacy-compliance/135590/dns0-eu-shuts-down-due-to-lack-of-funds" rel="noopener noreferrer">Techzine</a></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The Cloudflare withdrawal applies to clients that are geolocated in Belgium, which can include addresses just across the border that are placed there by mistake. The DNS0.EU date is the day the closure was reported; the exact last day of service is not confirmed.</p>
+    </section>
+
+    <section id="promises">
+      <h2>What it never does</h2>
+      <ul>
+        <li><strong>It never changes anything.</strong> dnsgone only reads. It does not edit DNS settings or files.</li>
+        <li><strong>It never asks for root.</strong> No administrator rights, no raw sockets.</li>
+        <li><strong>It never phones home.</strong> No telemetry, no analytics, no update check.</li>
+        <li><strong><code>list</code> and <code>scan</code> never touch the network.</strong> The dataset is compiled into the binary and nothing is fetched at run time.</li>
+        <li><strong><code>check</code> sends as little as it can.</strong> DNS queries go only to resolvers your machine is already set to use, and only for a few fixed names: <code>example.com</code>, plus three test names when the resolver is a router. It prints what it is about to send before sending it, and <code>--offline</code> sends nothing.</li>
+        <li><strong>It looks up your country only if you ask.</strong> <code>check --detect-country</code> makes one HTTPS request to Cloudflare. It never happens unless you pass that flag.</li>
+        <li><strong>It does not help anyone get around a block.</strong> It reports that a resolver is gone. Which resolver you use next is your decision.</li>
+      </ul>
+      <p>The code forbids <code>unsafe</code>, keeps overflow checks on in release builds, and is dual-licensed under MIT and Apache-2.0.</p>
+    </section>
+
+    <section id="dataset">
+      <h2>The dataset</h2>
+      <p>The list lives in one TOML file, <code>crates/dnsgone-core/data/resolvers.toml</code>, and is compiled into the binary. Every entry carries its evidence: the operator's own notice, or at least two independent reports. Each source records the day it was read and can carry an <code>archived</code> link to a snapshot, so the evidence survives if the original page moves. The date is the first day on which clients in that country no longer get answers.</p>
+<pre>[[withdrawal]]
+operator  = "quad9"
+country   = "FR"            <span class="d"># ISO 3166-1 alpha-2, upper case</span>
+effective = "2026-11-24"
+status    = "active"        <span class="d"># announced | active | reversed</span>
+note      = "Clients get a refusal with Extended DNS Error 18 (Prohibited)."
+sources   = [
+    { url = "https://...", kind = "operator", retrieved = "2026-12-18" },
+]</pre>
+      <p>Found a mistake or a withdrawal that is missing? Open a pull request on <a href="https://github.com/adaschevici/dnsgone">GitHub</a> that changes this file. Please include the source, the date you read it, and an archive snapshot.</p>
+    </section>
+
+    <section id="faq">
+      <h2>Questions</h2>
+      <dl>
+        <div><dt>Will dnsgone fix my DNS?</dt><dd>No. It tells you what is withdrawn and where your configuration depends on it. Changing the configuration stays with you.</dd></div>
+        <div><dt>Which resolver should I switch to?</dt><dd>dnsgone does not recommend one. Your ISP's resolver, another public resolver that still serves your country, or a recursive resolver you run yourself are the usual choices.</dd></div>
+        <div><dt>I am not in Belgium or France. Why should I care?</dt><dd>Withdrawals follow geolocation, and geolocation is sometimes wrong near borders, on VPNs and on recently reassigned address ranges. The list has also grown twice in the last two months.</dd></div>
+        <div><dt>How current is the list?</dt><dd>The first line of every run prints the date the dataset was last reviewed. A newer release carries a newer list. There is no automatic update, on purpose.</dd></div>
+        <div><dt>Why does this site load so fast?</dt><dd>It is one HTML file with no scripts, no web fonts and no third-party requests.</dd></div>
+      </dl>
+    </section>
+
+    <footer>
+      dnsgone is open source under MIT or Apache-2.0, at your option. It is not affiliated with Cloudflare, Quad9, Cisco, Mullvad or DNS0.EU.
+    </footer>
+  </main>
+</div>
+</body>
+</html>
