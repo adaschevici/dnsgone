@@ -15,6 +15,7 @@
 use std::sync::Arc;
 #[cfg(feature = "detect-country")]
 use std::time::Duration;
+use std::time::Instant;
 
 #[cfg(any(feature = "detect-country", test))]
 use dnsgone_core::dataset::is_country_code;
@@ -26,7 +27,8 @@ pub const ENDPOINTS: [&str; 2] = [
     "https://www.cloudflare.com/cdn-cgi/trace",
 ];
 
-/// Time allowed for each endpoint, from connecting to the last byte.
+/// Time allowed for each endpoint, from connecting to the last byte, unless
+/// the run's deadline is nearer.
 #[cfg(feature = "detect-country")]
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -66,9 +68,10 @@ pub fn parse_trace(body: &str) -> Option<String> {
 }
 
 /// Asks each endpoint in turn and returns the first usable country, or a
-/// short description of what went wrong at each.
+/// short description of what went wrong at each. No request is started or
+/// waited for after `deadline`.
 #[cfg(feature = "detect-country")]
-pub fn detect() -> Result<Detected, String> {
+pub fn detect(deadline: Instant) -> Result<Detected, String> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
     // rustls marks its ring provider as deprecated because it has no
@@ -94,7 +97,17 @@ pub fn detect() -> Result<Detected, String> {
 
     let mut failures = Vec::new();
     for endpoint in ENDPOINTS {
-        let body = agent.get(endpoint).call().and_then(|mut response| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            failures.push(format!("{endpoint}: not asked, the time limit was reached"));
+            continue;
+        }
+        let request = agent
+            .get(endpoint)
+            .config()
+            .timeout_global(Some(left.min(TIMEOUT)))
+            .build();
+        let body = request.call().and_then(|mut response| {
             response
                 .body_mut()
                 .with_config()
@@ -114,7 +127,7 @@ pub fn detect() -> Result<Detected, String> {
 
 /// This build was made without the HTTPS client.
 #[cfg(not(feature = "detect-country"))]
-pub fn detect() -> Result<Detected, String> {
+pub fn detect(_deadline: Instant) -> Result<Detected, String> {
     Err("this build was made without country detection; pass --country CC".to_owned())
 }
 
@@ -190,7 +203,7 @@ mod tests {
     #[cfg(not(feature = "detect-country"))]
     #[test]
     fn a_build_without_the_feature_says_so_and_sends_nothing() {
-        let err = detect().unwrap_err();
+        let err = detect(Instant::now()).unwrap_err();
         assert!(err.contains("without country detection"), "{err}");
     }
 

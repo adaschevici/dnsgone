@@ -4,7 +4,8 @@
 //! from the user's files or history. It goes over UDP with a random ID from
 //! an OS-chosen port, and over TCP only if the resolver says the answer was
 //! truncated. Everything has a timeout and a fixed number of attempts, so a
-//! run sends at most a handful of packets per resolver.
+//! run sends at most a handful of packets per resolver. Every wait is also
+//! cut short by the deadline of the whole run, which the caller passes in.
 //!
 //! The response is untrusted. It is used only if it is a response, carries
 //! the ID and the question that were sent, and parses; anything else is
@@ -31,7 +32,7 @@ pub const PROBE_NAME: &str = "example.com";
 /// The port resolvers listen on.
 pub const DNS_PORT: u16 = 53;
 
-/// How long to wait for each attempt.
+/// How long to wait for each attempt, unless the run's deadline is nearer.
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// UDP attempts per resolver: one query and one retry.
@@ -78,6 +79,8 @@ pub enum Detail {
     Answer(Answer),
     /// Nothing valid arrived in time.
     Timeout,
+    /// The run's time limit was reached before this query; nothing was sent.
+    NotSent,
     /// The query could not be sent or the connection failed.
     NetworkError {
         /// The operating system's description.
@@ -259,9 +262,30 @@ pub fn classify(parsed: &Parsed) -> ProbeResult {
     }
 }
 
-/// Sends the probe query to `target` and reports what came back.
-pub fn probe(target: SocketAddr) -> ProbeReport {
-    let (result, detail) = match exchange(target, PROBE_NAME, Rtype::A) {
+/// The report for a resolver that was not asked because the run's time
+/// limit had been reached.
+pub fn not_sent(address: IpAddr) -> ProbeReport {
+    ProbeReport {
+        address,
+        result: ProbeResult::NoAnswer,
+        detail: Detail::NotSent,
+    }
+}
+
+/// The time one network step may take: the usual timeout, or what is left
+/// until `deadline` if that is less. `None` once the deadline has passed.
+fn step_limit(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then(|| left.min(TIMEOUT))
+}
+
+/// Sends the probe query to `target` and reports what came back. Nothing
+/// is sent or waited for after `deadline`.
+pub fn probe(target: SocketAddr, deadline: Instant) -> ProbeReport {
+    if step_limit(deadline).is_none() {
+        return not_sent(target.ip());
+    }
+    let (result, detail) = match exchange(target, PROBE_NAME, Rtype::A, deadline) {
         Ok(Some((parsed, transport))) => (
             classify(&parsed),
             Detail::Answer(Answer {
@@ -287,9 +311,9 @@ pub fn probe(target: SocketAddr) -> ProbeReport {
 }
 
 /// Asks `target` for the TXT records of `name`, with the same limits and
-/// validation as the probe.
-pub fn lookup_txt(target: SocketAddr, name: &str) -> TxtOutcome {
-    match exchange(target, name, Rtype::TXT) {
+/// validation as the probe. Nothing is sent or waited for after `deadline`.
+pub fn lookup_txt(target: SocketAddr, name: &str, deadline: Instant) -> TxtOutcome {
+    match exchange(target, name, Rtype::TXT, deadline) {
         Ok(Some((parsed, _))) => txt_outcome(&parsed),
         Ok(None) | Err(_) => TxtOutcome::Unusable,
     }
@@ -323,21 +347,27 @@ fn exchange(
     target: SocketAddr,
     name: &str,
     qtype: Rtype,
+    deadline: Instant,
 ) -> io::Result<Option<(Parsed, &'static str)>> {
     let local: SocketAddr = match target {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
     for _ in 0..UDP_ATTEMPTS {
+        // No retry once the run is out of time.
+        let Some(limit) = step_limit(deadline) else {
+            break;
+        };
         // A new socket per attempt: a new source port and a new ID.
         let socket = UdpSocket::bind(local)?;
         // Connected, so the kernel drops datagrams from any other address.
         socket.connect(target)?;
         let id = random_id()?;
         socket.send(&build_query_for(id, name, qtype)?)?;
-        match receive_udp(&socket, id, name, qtype)? {
+        match receive_udp(&socket, id, name, qtype, limit)? {
             Some(parsed) if parsed.truncated => {
-                return exchange_tcp(target, name, qtype).map(|parsed| parsed.map(|p| (p, "tcp")));
+                return exchange_tcp(target, name, qtype, deadline)
+                    .map(|parsed| parsed.map(|p| (p, "tcp")));
             }
             Some(parsed) => return Ok(Some((parsed, "udp"))),
             None => {}
@@ -351,8 +381,9 @@ fn receive_udp(
     id: u16,
     name: &str,
     qtype: Rtype,
+    limit: Duration,
 ) -> io::Result<Option<Parsed>> {
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + limit;
     let mut buffer = [0u8; UDP_BUFFER];
     for _ in 0..MAX_DATAGRAMS {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -401,7 +432,15 @@ fn read_exact_until(
     Ok(())
 }
 
-fn exchange_tcp(target: SocketAddr, name: &str, qtype: Rtype) -> io::Result<Option<Parsed>> {
+fn exchange_tcp(
+    target: SocketAddr,
+    name: &str,
+    qtype: Rtype,
+    overall: Instant,
+) -> io::Result<Option<Parsed>> {
+    let Some(limit) = step_limit(overall) else {
+        return Ok(None);
+    };
     let id = random_id()?;
     let query = build_query_for(id, name, qtype)?;
     let Ok(length) = u16::try_from(query.len()) else {
@@ -410,15 +449,18 @@ fn exchange_tcp(target: SocketAddr, name: &str, qtype: Rtype) -> io::Result<Opti
             "query too long",
         ));
     };
-    let mut stream = match TcpStream::connect_timeout(&target, TIMEOUT) {
+    let mut stream = match TcpStream::connect_timeout(&target, limit) {
         Ok(stream) => stream,
         Err(err) if is_timeout(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
     // One time limit for the whole exchange. A timeout per read would let a
     // server that sends a byte every few seconds hold the probe for hours.
-    let deadline = Instant::now() + TIMEOUT;
-    stream.set_write_timeout(Some(TIMEOUT))?;
+    let Some(limit) = step_limit(overall) else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + limit;
+    stream.set_write_timeout(Some(limit))?;
 
     let mut framed = Vec::with_capacity(query.len().saturating_add(2));
     framed.extend_from_slice(&length.to_be_bytes());
@@ -444,6 +486,19 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    /// A deadline no test reaches.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(600)
+    }
+
+    fn probe(target: SocketAddr) -> ProbeReport {
+        super::probe(target, later())
+    }
+
+    fn lookup_txt(target: SocketAddr, name: &str) -> TxtOutcome {
+        super::lookup_txt(target, name, later())
+    }
 
     /// Builds a response to `query` with the given code and extended errors.
     fn response(query: &[u8], rcode: Rcode, extended: &[u16], answers: bool) -> Vec<u8> {
@@ -630,6 +685,69 @@ mod tests {
         assert_eq!(report.detail, Detail::Timeout);
         // Two attempts of eight datagrams each, not two full timeouts.
         assert!(started.elapsed() < TIMEOUT);
+    }
+
+    #[test]
+    fn nothing_is_sent_once_the_run_is_out_of_time() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = socket.local_addr().unwrap();
+        let report = super::probe(target, Instant::now());
+        assert_eq!(report, not_sent(target.ip()));
+        assert_eq!(report.result, ProbeResult::NoAnswer);
+        assert_eq!(
+            super::lookup_txt(target, "marker.example.net", Instant::now()),
+            TxtOutcome::Unusable
+        );
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buffer = [0u8; 512];
+        assert!(socket.recv_from(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn the_run_deadline_cuts_a_silent_probe_short() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = socket.local_addr().unwrap();
+        let limit = Duration::from_millis(400);
+        let started = Instant::now();
+        let report = super::probe(target, started + limit);
+        let elapsed = started.elapsed();
+        assert_eq!(report.result, ProbeResult::NoAnswer);
+        assert_eq!(report.detail, Detail::Timeout);
+        assert!(elapsed >= limit, "{elapsed:?}");
+        // Far less than one ordinary attempt, and no retry after the limit.
+        assert!(elapsed < TIMEOUT, "{elapsed:?}");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buffer = [0u8; 512];
+        assert!(socket.recv_from(&mut buffer).is_ok());
+        assert!(socket.recv_from(&mut buffer).is_err());
+    }
+
+    #[test]
+    fn the_run_deadline_cuts_a_slow_tcp_answer_short() {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            let (length, peer) = udp.recv_from(&mut buffer).unwrap();
+            let mut truncated = response(&buffer[..length], Rcode::NOERROR, &[], false);
+            truncated[2] |= 0x02; // TC
+            udp.send_to(&truncated, peer).unwrap();
+            // Accept the connection and then say nothing.
+            let (stream, _) = tcp.accept().unwrap();
+            thread::sleep(Duration::from_secs(5));
+            drop(stream);
+        });
+        let limit = Duration::from_millis(600);
+        let started = Instant::now();
+        let report = super::probe((Ipv4Addr::LOCALHOST, port).into(), started + limit);
+        let elapsed = started.elapsed();
+        assert_eq!(report.detail, Detail::Timeout);
+        assert!(elapsed < TIMEOUT, "{elapsed:?}");
     }
 
     #[test]

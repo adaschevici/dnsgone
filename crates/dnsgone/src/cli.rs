@@ -42,6 +42,9 @@ pub enum Command {
     Scan(ScanArgs),
 }
 
+/// Seconds a `check` run may take in total unless `--timeout` says otherwise.
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
+
 #[derive(Debug, Args)]
 pub struct CheckArgs {
     /// The country this machine is in (ISO 3166-1 alpha-2, e.g. BE). Without
@@ -71,6 +74,17 @@ pub struct CheckArgs {
     /// example the upstream set on your router. Can be repeated.
     #[arg(long, value_name = "ADDRESS")]
     pub resolver: Vec<IpAddr>,
+
+    /// Stop after this many seconds in total (1 to 600). Questions that
+    /// were not asked or answered by then count as unanswered, and the
+    /// verdict is then never an all-clear.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        default_value_t = DEFAULT_TIMEOUT_SECONDS,
+        value_parser = clap::value_parser!(u64).range(1..=600)
+    )]
+    pub timeout: u64,
 }
 
 #[derive(Debug, Args)]

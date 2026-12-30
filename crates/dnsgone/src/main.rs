@@ -19,7 +19,7 @@ mod walk;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -74,7 +74,8 @@ fn run(cli: &Cli) -> Result<u8> {
                 Some(date) => date,
                 None => today_utc()?,
             };
-            let report = check::run(&dataset, today, args, &check::Host)?;
+            let host = check::Host::with_time_limit(Duration::from_secs(args.timeout));
+            let report = check::run(&dataset, today, args, &host)?;
             let code = match report.assessment.verdict {
                 Verdict::AffectedNow => EXIT_FINDINGS,
                 Verdict::Inconclusive => EXIT_INCOMPLETE,

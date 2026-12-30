@@ -8,6 +8,7 @@
 
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use dnsgone_core::verdict::{
@@ -41,10 +42,27 @@ pub trait Environment {
     fn detect_country(&self) -> Result<Detected, String>;
     /// Tells the user what is about to be sent, before it is sent.
     fn announce(&self, message: &str);
+    /// True once the time allowed for the whole run has passed. From then
+    /// on nothing more is sent.
+    fn out_of_time(&self) -> bool;
 }
 
 /// The real machine.
-pub struct Host;
+pub struct Host {
+    deadline: Instant,
+}
+
+impl Host {
+    /// A host whose network steps all end within `limit` from now.
+    pub fn with_time_limit(limit: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            // A limit too large to add to the clock is no limit; the
+            // command line caps it far below that.
+            deadline: now.checked_add(limit).unwrap_or(now),
+        }
+    }
+}
 
 impl Environment for Host {
     fn system_resolvers(&self) -> Result<SystemResolvers> {
@@ -52,20 +70,24 @@ impl Environment for Host {
     }
 
     fn probe(&self, address: IpAddr) -> ProbeReport {
-        probe::probe(SocketAddr::new(address, DNS_PORT))
+        probe::probe(SocketAddr::new(address, DNS_PORT), self.deadline)
     }
 
     fn lookup_txt(&self, address: IpAddr, name: &str) -> TxtOutcome {
-        probe::lookup_txt(SocketAddr::new(address, DNS_PORT), name)
+        probe::lookup_txt(SocketAddr::new(address, DNS_PORT), name, self.deadline)
     }
 
     fn detect_country(&self) -> Result<Detected, String> {
-        geo::detect()
+        geo::detect(self.deadline)
     }
 
     fn announce(&self, message: &str) {
         // Best effort: a closed stderr must not stop the check.
         let _ = writeln!(io::stderr(), "dnsgone: {}", escape(message));
+    }
+
+    fn out_of_time(&self) -> bool {
+        Instant::now() >= self.deadline
     }
 }
 
@@ -89,7 +111,14 @@ pub struct CheckReport<'a> {
     pub offline: bool,
     #[serde(flatten)]
     pub assessment: Assessment<'a>,
-    /// One entry per probe query that was sent.
+    /// True when the time limit (`--timeout`) was reached before every
+    /// question had been asked and answered. The verdict is then never an
+    /// all-clear.
+    pub timed_out: bool,
+    /// The time limit of the run, in seconds.
+    pub timeout_seconds: u64,
+    /// One entry per resolver that was probed, or would have been had the
+    /// time limit not been reached.
     pub probes: Vec<ProbeReport>,
     /// One entry per local resolver that was asked what it forwards to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -165,7 +194,11 @@ pub fn run<'a>(
             ));
         }
         for target in targets {
-            probes.push(env.probe(target));
+            probes.push(if env.out_of_time() {
+                probe::not_sent(target)
+            } else {
+                env.probe(target)
+            });
         }
 
         let locals = forwarder_targets(dataset, &system.addresses, MAX_FORWARDERS);
@@ -179,7 +212,11 @@ pub fn run<'a>(
             ));
         }
         for local in locals {
-            let health = env.probe(local);
+            let health = if env.out_of_time() {
+                probe::not_sent(local)
+            } else {
+                env.probe(local)
+            };
             // A resolver that does not resolve an ordinary name is not
             // asked anything else.
             let found = (health.result == ProbeResult::Serving).then(|| {
@@ -196,6 +233,9 @@ pub fn run<'a>(
             forwarders.extend(found);
         }
     }
+    // Asked after the last network step. Every step ends at the deadline,
+    // so being past it means something was skipped or cut short.
+    let timed_out = !args.offline && env.out_of_time();
 
     let observations: Vec<ProbeObservation> = probes
         .iter()
@@ -204,7 +244,7 @@ pub fn run<'a>(
             result: p.result,
         })
         .collect();
-    let assessment = assess(
+    let mut assessment = assess(
         dataset,
         Evidence {
             today,
@@ -215,6 +255,12 @@ pub fn run<'a>(
         },
     );
 
+    // An all-clear needs every answer. Findings that were already made
+    // stand: they rest on the dataset or on answers that did arrive.
+    if timed_out && assessment.verdict == Verdict::NotAffected {
+        assessment.verdict = Verdict::Inconclusive;
+    }
+
     Ok(CheckReport {
         format: FORMAT_VERSION,
         dataset_updated: dataset.updated,
@@ -224,9 +270,19 @@ pub fn run<'a>(
         resolver_source: system.source,
         offline: args.offline,
         assessment,
+        timed_out,
+        timeout_seconds: args.timeout,
         probes,
         forwarders,
     })
+}
+
+fn seconds(count: u64) -> String {
+    if count == 1 {
+        "1 second".to_owned()
+    } else {
+        format!("{count} seconds")
+    }
 }
 
 fn days(count: i64) -> String {
@@ -268,6 +324,7 @@ fn probe_text(detail: &Detail) -> String {
             text
         }
         Detail::Timeout => "no answer within the time limit".to_owned(),
+        Detail::NotSent => "not asked, the run's time limit was reached".to_owned(),
         Detail::NetworkError { message } => format!("network error: {message}"),
     }
 }
@@ -370,6 +427,15 @@ fn advice(verdict: Verdict) -> &'static str {
 pub fn write_human(out: &mut impl Write, report: &CheckReport<'_>) -> io::Result<()> {
     writeln!(out, "Verdict: {}", verdict_line(report.assessment.verdict))?;
     writeln!(out)?;
+    if report.timed_out {
+        writeln!(
+            out,
+            "Stopped at the time limit of {} (--timeout). Some questions were not asked or \
+             not answered, so this is not a complete check.",
+            seconds(report.timeout_seconds)
+        )?;
+        writeln!(out)?;
+    }
 
     let country = report.country.as_deref();
     match (&report.country_source, country) {
@@ -468,6 +534,8 @@ mod tests {
         probed: RefCell<Vec<IpAddr>>,
         asked: RefCell<Vec<(IpAddr, String)>>,
         announced: RefCell<Vec<String>>,
+        /// Network steps allowed before the fake clock runs out.
+        budget: usize,
     }
 
     impl Fake {
@@ -480,7 +548,13 @@ mod tests {
                 probed: RefCell::new(Vec::new()),
                 asked: RefCell::new(Vec::new()),
                 announced: RefCell::new(Vec::new()),
+                budget: usize::MAX,
             }
+        }
+
+        fn with_budget(mut self, budget: usize) -> Self {
+            self.budget = budget;
+            self
         }
 
         fn with_txt(mut self, txt: fn(&str) -> TxtOutcome) -> Self {
@@ -530,6 +604,11 @@ mod tests {
         fn announce(&self, message: &str) {
             self.announced.borrow_mut().push(message.to_owned());
         }
+
+        fn out_of_time(&self) -> bool {
+            // Out of time once this many network steps have been made.
+            self.probed.borrow().len() + self.asked.borrow().len() >= self.budget
+        }
     }
 
     fn refused(_: IpAddr) -> (ProbeResult, Detail) {
@@ -568,6 +647,7 @@ mod tests {
             json: false,
             offline,
             resolver: resolver.iter().map(|s| s.parse().unwrap()).collect(),
+            timeout: crate::cli::DEFAULT_TIMEOUT_SECONDS,
         }
     }
 
@@ -754,6 +834,77 @@ mod tests {
         let text = human(&report);
         assert!(text.contains("The resolver it forwards to is not known to be withdrawn"));
         assert!(text.contains("its queries reach the internet from 195.130.130.5"));
+    }
+
+    #[test]
+    fn a_run_within_its_time_limit_says_so() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&[ROUTER], serving).with_txt(via_the_isp);
+        let args = args(Some("BE"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert!(!report.timed_out);
+        assert!(!human(&report).contains("time limit"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["timed_out"], false);
+        assert_eq!(json["timeout_seconds"], 30);
+    }
+
+    #[test]
+    fn out_of_time_before_the_first_probe_sends_nothing_and_is_inconclusive() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&["1.1.1.1", ROUTER], serving)
+            .with_txt(via_the_isp)
+            .with_budget(0);
+        let args = args(None, false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert!(report.timed_out);
+        assert_eq!(report.assessment.verdict, Verdict::Inconclusive);
+        assert!(env.probed.borrow().is_empty());
+        assert!(env.asked.borrow().is_empty());
+        assert_eq!(report.probes.len(), 2);
+        assert!(report.probes.iter().all(|p| p.detail == Detail::NotSent));
+        let text = human(&report);
+        assert!(text.contains("Stopped at the time limit of 30 seconds (--timeout)."));
+        assert!(text.contains("not asked, the run's time limit was reached"));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["timed_out"], true);
+        assert_eq!(json["probes"][0]["detail"]["kind"], "not_sent");
+    }
+
+    #[test]
+    fn a_run_that_ends_at_the_time_limit_is_never_an_all_clear() {
+        let data = Dataset::embedded().unwrap();
+        // The same answers give an all-clear when there is time for them
+        // (see a_router_that_forwards_to_an_unlisted_resolver_is_an_all_clear).
+        let env = Fake::new(&[ROUTER], serving)
+            .with_txt(via_the_isp)
+            .with_budget(2);
+        let args = args(Some("BE"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert!(report.timed_out);
+        assert_eq!(report.assessment.verdict, Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn a_finding_made_before_the_time_limit_stands() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&["9.9.9.9", ROUTER], refused).with_budget(1);
+        let args = args(Some("FR"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert!(report.timed_out);
+        assert_eq!(report.assessment.verdict, Verdict::AffectedNow);
+        let nine: IpAddr = "9.9.9.9".parse().unwrap();
+        assert_eq!(*env.probed.borrow(), [nine]);
+    }
+
+    #[test]
+    fn an_offline_run_has_no_time_limit_to_reach() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&["8.8.8.8"], serving).with_budget(0);
+        let args = args(Some("BE"), true, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert!(!report.timed_out);
+        assert_eq!(report.assessment.verdict, Verdict::NotAffected);
     }
 
     #[test]

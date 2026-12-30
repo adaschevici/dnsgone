@@ -6,6 +6,14 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `dnsgone check --timeout <seconds>` limits the whole run, 30 seconds by
+  default. At the limit nothing more is sent, the report says so
+  (`timed_out` in JSON, and probes that were skipped have the detail
+  `not_sent`), and the verdict is never an all-clear. Before, a network
+  that dropped every query could keep a run going for a few minutes.
+
 ## [0.1.0] - 2026-12-29
 
 First release.

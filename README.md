@@ -60,6 +60,7 @@ dnsgone check --detect-country    # ask Cloudflare which country I am in
 dnsgone check                     # no country: only a probe can tell
 dnsgone check --offline --country BE          # send nothing
 dnsgone check --resolver 1.1.1.1 --country BE # what my router uses
+dnsgone check --timeout 10                    # give up after 10 seconds
 dnsgone check --json
 ```
 
@@ -150,8 +151,11 @@ Limits:
   path between your router and the internet can also forge the answers
   `check` relies on, in either direction. Such a person already controls
   every name your machine looks up.
-- Every exchange has a time limit, about 12 seconds per question at most. A run
-  against resolvers that all stay silent can still take a few minutes.
+- A run takes 30 seconds at most. `--timeout <seconds>` changes that, from 1
+  to 600. When the limit is reached, nothing more is sent, questions that
+  were not asked or answered count as unanswered, the report says so, and
+  the verdict is never "not affected". A finding that was already made
+  stands.
 - Cloudflare is recognised by address blocks that cover all of Cloudflare,
   so "forwards to Cloudflare 1.1.1.1" also matches Cloudflare's paid DNS
   products.

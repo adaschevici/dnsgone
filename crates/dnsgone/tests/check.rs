@@ -188,3 +188,16 @@ fn the_system_resolver_list_is_read_without_error() {
     assert!(stdout.starts_with("Verdict: "));
     assert!(stdout.contains("resolv.conf"));
 }
+
+#[test]
+fn the_time_limit_must_be_between_1_and_600_seconds() {
+    for value in ["0", "601", "-1", "soon", ""] {
+        let (code, stdout, stderr) = check(&["--offline", "--timeout", value]);
+        assert_eq!(code, 2, "{value:?}: {stdout}{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+    }
+    for value in ["1", "600"] {
+        let (code, _, stderr) = check(&["--offline", "--timeout", value, "--resolver", "8.8.8.8"]);
+        assert_eq!(code, 0, "{value:?}: {stderr}");
+    }
+}
