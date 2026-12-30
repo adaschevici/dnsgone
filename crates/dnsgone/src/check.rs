@@ -509,6 +509,19 @@ pub fn write_human(out: &mut impl Write, report: &CheckReport<'_>) -> io::Result
 
     writeln!(out)?;
     writeln!(out, "{}", advice(report.assessment.verdict))?;
+    // A remark for setups that work today. When something is already
+    // wrong, the advice above is what matters.
+    if let Some(operator) = report.assessment.single_operator
+        && report.assessment.verdict != Verdict::AffectedNow
+    {
+        writeln!(
+            out,
+            "Note: every resolver this machine uses is run by {}. If it stops serving your \
+             country, name lookups here stop with it. A second resolver from another \
+             operator avoids that.",
+            escape(operator.name)
+        )?;
+    }
     if report.offline {
         writeln!(out, "No network was used (--offline).")?;
     }
@@ -905,6 +918,63 @@ mod tests {
         let report = run(&data, today(), &args, &env).unwrap();
         assert!(!report.timed_out);
         assert_eq!(report.assessment.verdict, Verdict::NotAffected);
+    }
+
+    fn single(resolvers: &[&'static str], txt: fn(&str) -> TxtOutcome) -> Option<String> {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(resolvers, serving).with_txt(txt);
+        let args = args(Some("CH"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        report.assessment.single_operator.map(|op| op.id.to_owned())
+    }
+
+    #[test]
+    fn resolvers_of_one_operator_get_a_remark_and_the_same_verdict() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&["1.1.1.1", "2606:4700:4700::1001"], serving);
+        let args = args(Some("CH"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert_eq!(report.assessment.verdict, Verdict::NotAffected);
+        let text = human(&report);
+        assert!(
+            text.contains("Note: every resolver this machine uses is run by Cloudflare 1.1.1.1."),
+            "{text}"
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["single_operator"]["id"], "cloudflare");
+        assert_eq!(json["verdict"]["state"], "not_affected");
+    }
+
+    #[test]
+    fn the_remark_needs_every_resolver_to_be_the_same_known_operator() {
+        // Two operators, or one resolver nobody here knows.
+        assert_eq!(single(&["1.1.1.1", "9.9.9.9"], via_the_isp), None);
+        assert_eq!(single(&["1.1.1.1", "8.8.8.8"], via_the_isp), None);
+        assert_eq!(single(&["8.8.8.8"], via_the_isp), None);
+        assert_eq!(single(&[], via_the_isp), None);
+        // A router counts as the operator it forwards to, if that is known.
+        assert_eq!(
+            single(&[ROUTER], via_cloudflare),
+            Some("cloudflare".to_owned())
+        );
+        assert_eq!(
+            single(&[ROUTER, "1.0.0.1"], via_cloudflare),
+            Some("cloudflare".to_owned())
+        );
+        assert_eq!(single(&[ROUTER, "9.9.9.9"], via_cloudflare), None);
+        assert_eq!(single(&[ROUTER], via_the_isp), None);
+        assert_eq!(single(&[ROUTER], |_| TxtOutcome::Unusable), None);
+    }
+
+    #[test]
+    fn the_remark_is_left_out_of_the_text_when_something_is_already_wrong() {
+        let data = Dataset::embedded().unwrap();
+        let env = Fake::new(&["9.9.9.9"], refused);
+        let args = args(Some("FR"), false, &[]);
+        let report = run(&data, today(), &args, &env).unwrap();
+        assert_eq!(report.assessment.verdict, Verdict::AffectedNow);
+        assert!(report.assessment.single_operator.is_some());
+        assert!(!human(&report).contains("Note:"));
     }
 
     #[test]

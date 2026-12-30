@@ -224,3 +224,21 @@ fn a_reversed_withdrawal_is_an_all_clear_for_that_country() {
     ]);
     assert_eq!(code, 1, "{stdout}");
 }
+
+#[test]
+fn a_single_operator_is_remarked_on_without_changing_the_exit_code() {
+    let (code, stdout, _) = check(&["--offline", "--country", "CH", "--resolver", "1.1.1.1"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(stdout.contains("Note: every resolver this machine uses is run by Cloudflare"));
+    let (code, stdout, _) = check(&[
+        "--offline",
+        "--country",
+        "CH",
+        "--resolver",
+        "1.1.1.1",
+        "--resolver",
+        "8.8.8.8",
+    ]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(!stdout.contains("Note:"), "{stdout}");
+}

@@ -14,6 +14,9 @@ All notable changes to this project are recorded here. The format follows
   `not_sent`), and the verdict is never an all-clear. Before, a network
   that dropped every query could keep a run going for a few minutes.
 
+- `dnsgone check` remarks when every resolver the machine uses is run by
+  one operator, directly or through a router (`single_operator` in JSON).
+  It is a note only and never changes the verdict or the exit code.
 - Dataset: OpenDNS in Portugal, withdrawn on 2024-06-28 and restored on
   2024-07-23 according to Cisco. It is listed as reversed, so it shows in
   `list` and never counts as a finding.

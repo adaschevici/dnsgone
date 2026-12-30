@@ -227,6 +227,42 @@ pub struct Assessment<'a> {
     pub verdict: Verdict,
     /// One entry per distinct configured address, in the order given.
     pub resolvers: Vec<ResolverAssessment<'a>>,
+    /// Set when every configured resolver is run by the same operator, so
+    /// that one decision by that operator would end name resolution here.
+    /// A remark only: it never changes the verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub single_operator: Option<SingleOperator<'a>>,
+}
+
+/// The one operator every configured resolver depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SingleOperator<'a> {
+    /// Operator id.
+    pub id: &'a str,
+    /// Display name.
+    pub name: &'a str,
+}
+
+/// The operator all of `resolvers` depend on, directly or through a local
+/// resolver that was seen to forward to it. `None` as soon as one resolver
+/// is run by someone else or by someone unknown: a resolver outside the
+/// dataset, or a router whose upstream could not be identified.
+fn single_operator<'a>(resolvers: &[ResolverAssessment<'a>]) -> Option<SingleOperator<'a>> {
+    let mut found: Option<SingleOperator<'a>> = None;
+    for resolver in resolvers {
+        let this = match (resolver.operator, resolver.operator_name) {
+            (Some(id), Some(name)) => SingleOperator { id, name },
+            _ => match (resolver.forwards_to, resolver.forwards_to_name) {
+                (Some(id), Some(name)) => SingleOperator { id, name },
+                _ => return None,
+            },
+        };
+        match found {
+            Some(first) if first.id != this.id => return None,
+            _ => found = Some(this),
+        }
+    }
+    found
 }
 
 /// Whether `addr` is one that only means something on the local network:
@@ -343,7 +379,12 @@ pub fn assess<'a>(dataset: &'a Dataset, evidence: Evidence<'_>) -> Assessment<'a
         // No resolver list at all: nothing can be said.
         .unwrap_or(Verdict::Inconclusive);
 
-    Assessment { verdict, resolvers }
+    let single_operator = single_operator(&resolvers);
+    Assessment {
+        verdict,
+        resolvers,
+        single_operator,
+    }
 }
 
 /// Orders verdicts so that the greater one is the one to report.

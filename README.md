@@ -151,6 +151,10 @@ Limits:
   path between your router and the internet can also forge the answers
   `check` relies on, in either direction. Such a person already controls
   every name your machine looks up.
+- When every resolver is run by one operator, the report ends with a note
+  saying so. It is a remark about a single point of failure, not a finding:
+  the verdict and the exit code stay as they are. A router only counts when
+  the resolver behind it was identified.
 - A run takes 30 seconds at most. `--timeout <seconds>` changes that, from 1
   to 600. When the limit is reached, nothing more is sent, questions that
   were not asked or answered count as unanswered, the report says so, and
